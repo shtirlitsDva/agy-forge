@@ -1,0 +1,4994 @@
+"""Deterministic lifecycle hook engine for the Antigravity adversarial-review plugin.
+
+Enforces a hostile adversarial code + plan-adherence review loop across all
+Antigravity agents (CLI, App, IDE) using Antigravity's native hook contract:
+- PreInvocation: initializes/resets turn baseline ONLY when a new USER_EXPLICIT
+  turn starts (never on subagent/task wakeups or Stop continuations); stamps
+  newly arrived verified reviewer verdicts with the live code fingerprint.
+- PreToolUse (write_file|edit_file): denies file mutations inside the read-only
+  adversarial reviewer subagent, and denies tampering with gate state files.
+  Always emits explicit {"decision": "allow"} when permitting a tool call.
+- PostToolUse (write_file|edit_file|invoke_subagent|run_command): records
+  successful code edits (ignoring failed tool calls), tracks agent-owned git
+  worktrees, and captures spawn-time code fingerprints for verified
+  adversarial-reviewer subagent launches.
+- Stop: blocks termination (decision: "continue") whenever non-doc code files
+  changed in the current turn without a verified, transcript-backed passing
+  hostile subagent verdict (HIGH == 0, MEDIUM == 0, plan_gaps == 0) matching
+  both spawn-time and live code fingerprints, up to settings.max_rounds.
+
+Pure Python stdlib (no external dependencies). Always exits 0 with valid JSON
+on stdout (fails open on unexpected internal errors).
+"""
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+SETTINGS_PATH = PLUGIN_ROOT / "settings.json"
+STATE_DIR = PLUGIN_ROOT / ".state"
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "enabled": True,
+    "max_rounds": 4,
+    "doc_extensions": [
+        ".md",
+        ".mdx",
+        ".markdown",
+        ".txt",
+        ".rst",
+        ".adoc",
+        ".pdf",
+        ".docx",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".svg",
+        ".webp",
+        ".ico",
+    ],
+    "doc_basenames": [
+        "readme",
+        "license",
+        "licence",
+        "changelog",
+        "authors",
+        "notice",
+        "copying",
+    ],
+    "code_file_patterns": [
+        "cmakelists.txt",
+        "requirements*.txt",
+        "constraints*.txt",
+        "pip*.txt",
+    ],
+    "ignore_path_prefixes": [
+        ".git/",
+        ".venv/",
+        "venv/",
+        "node_modules/",
+        "__pycache__/",
+        ".pytest_cache/",
+        ".mypy_cache/",
+        ".ruff_cache/",
+    ],
+    "skip_tokens": ["#noreview", "[skip-review]"],
+    "reviewer_role_keywords": [
+        "adversarial",
+        "hostile",
+        "code reviewer",
+        "review auditor",
+    ],
+    "reviewer_type_names": ["adversarial-reviewer"],
+    "reviewer_model": "inherit",
+    "fail_on_plan_gaps": True,
+    "block_reviewer_writes": True,
+}
+
+REVIEWER_SENTINEL = "[ADVERSARIAL_REVIEW_TASK]"
+VERDICT_NAMED_FENCE_RE = re.compile(
+    r"```adversarial-review-verdict\s*(.*?)\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
+VERDICT_JSON_FENCE_RE = re.compile(
+    r"```json\s*(\{.*?\})\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
+SUBAGENT_CREATED_RE = re.compile(
+    r"Created the following subagent:\s*(\{.*?\})",
+    re.DOTALL,
+)
+SUBAGENT_MSG_HEADER_RE = re.compile(
+    r"\[Message\]\s+timestamp=\S+\s+sender=(\S+)\s+priority=\S+\s+content=(.*)",
+    re.DOTALL,
+)
+
+
+def load_settings(settings_path: Path = SETTINGS_PATH) -> dict[str, Any]:
+    merged = dict(DEFAULT_SETTINGS)
+    try:
+        if settings_path.is_file():
+            raw = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for key, default_val in DEFAULT_SETTINGS.items():
+                    if key not in raw or raw[key] is None:
+                        continue
+                    val = raw[key]
+                    if isinstance(default_val, bool):
+                        if isinstance(val, bool):
+                            merged[key] = val
+                    elif isinstance(default_val, int):
+                        if isinstance(val, int) and not isinstance(val, bool):
+                            merged[key] = val
+                    elif isinstance(default_val, list):
+                        if isinstance(val, list):
+                            merged[key] = [str(x) for x in val if isinstance(x, str) and x]
+                    elif isinstance(default_val, str):
+                        if isinstance(val, str) and val.strip():
+                            merged[key] = val.strip()
+    except Exception:
+        pass
+    return merged
+
+
+def _norm_posix(path_str: str) -> str:
+    p = path_str.replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _resolve_abs(path_str: str, cwd: str = "") -> str:
+    if not path_str:
+        return ""
+    p = Path(path_str)
+    if not p.is_absolute() and cwd:
+        p = Path(cwd) / p
+    try:
+        resolved = str(p.resolve())
+    except OSError:
+        resolved = os.path.abspath(str(p))
+    return _norm_posix(resolved)
+
+
+def _norm_compare(path_str: str, cwd: str = "") -> str:
+    resolved = _resolve_abs(path_str, cwd) if path_str else ""
+    return resolved.lower() if os.name == "nt" else resolved
+
+
+def _unquote_arg(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return str(value)
+    s = value.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, str):
+                return decoded
+        except Exception:
+            pass
+    return s
+
+
+def _is_gate_state_path(path_str: str, cwd: str = "") -> bool:
+    if not path_str:
+        return False
+    cmp_path = _norm_compare(path_str, cwd)
+    base = os.path.basename(cmp_path)
+    if base.startswith(".adversarial_review_state_"):
+        return True
+    state_dir_cmp = _norm_compare(str(STATE_DIR)).rstrip("/") + "/"
+    return cmp_path.startswith(state_dir_cmp)
+
+
+def is_ignored_path(
+    path_str: str,
+    settings: dict[str, Any],
+    artifact_dir: str = "",
+    base_dir: str = "",
+) -> bool:
+    if not path_str:
+        return True
+    norm = _norm_posix(path_str)
+    low = norm.lower()
+
+    if artifact_dir:
+        art_cmp = _norm_compare(artifact_dir).rstrip("/") + "/"
+        if os.path.isabs(path_str) and _norm_compare(path_str).startswith(art_cmp):
+            return True
+
+    if _is_gate_state_path(path_str, base_dir):
+        return True
+
+    # Always ignore Antigravity internal brain / system_generated files.
+    if "/.system_generated/" in low or low.startswith(".system_generated/"):
+        return True
+    if "/.gemini/antigravity" in low and "/brain/" in low:
+        return True
+
+    # For absolute paths, strip base_dir before checking ignore_path_prefixes so
+    # unrelated ancestor folders on disk cannot cause false ignores.
+    rel_check = low
+    if os.path.isabs(path_str):
+        if base_dir:
+            base_cmp = _norm_compare(base_dir).rstrip("/") + "/"
+            p_cmp = _norm_compare(path_str)
+            if p_cmp.startswith(base_cmp):
+                rel_check = p_cmp[len(base_cmp):]
+            else:
+                rel_check = os.path.basename(p_cmp)
+        else:
+            rel_check = os.path.basename(low)
+
+    prefixes = [
+        _norm_posix(p).lower().rstrip("/") + "/"
+        for p in settings.get("ignore_path_prefixes", [])
+        if p
+    ]
+    parts = rel_check.lstrip("/").split("/")
+    for pref in prefixes:
+        pref_seg = pref.rstrip("/")
+        if rel_check.startswith(pref) or f"/{pref}" in rel_check:
+            return True
+        if "/" not in pref_seg and pref_seg in parts[:-1]:
+            return True
+    return False
+
+
+def is_doc_file(path_str: str, settings: dict[str, Any]) -> bool:
+    norm = _norm_posix(path_str)
+    lower_name = os.path.basename(norm).lower()
+
+    # Code/build files that happen to share doc extensions (e.g. CMakeLists.txt, requirements.txt).
+    for pat in settings.get("code_file_patterns", DEFAULT_SETTINGS["code_file_patterns"]):
+        if pat and fnmatch.fnmatch(lower_name, pat.lower()):
+            return False
+
+    ext = Path(lower_name).suffix.lower()
+    doc_exts = {e.lower() for e in settings.get("doc_extensions", [])}
+    if ext and ext in doc_exts:
+        return True
+    if not ext:
+        doc_names = {
+            n.lower()
+            for n in settings.get("doc_basenames", DEFAULT_SETTINGS["doc_basenames"])
+        }
+        if lower_name in doc_names:
+            return True
+    return False
+
+
+def file_sha256(path: Path) -> str:
+    try:
+        if not path.exists():
+            return "__DELETED__"
+        if path.is_dir():
+            return "__DIR__"
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return "__UNREADABLE__"
+
+
+def _run_git(cwd: str, args: list[str], timeout: float = 4.0) -> tuple[int, bytes]:
+    try:
+        r = subprocess.run(
+            ["git", "-C", cwd, *args],
+            capture_output=True,
+            timeout=timeout,
+        )
+        return r.returncode, r.stdout
+    except Exception:
+        return -1, b""
+
+
+def git_repo_root(cwd: str, timeout: float = 4.0) -> str:
+    if not cwd or not os.path.isdir(cwd):
+        return ""
+    rc, out = _run_git(cwd, ["rev-parse", "--show-toplevel"], timeout=timeout)
+    if rc != 0:
+        return ""
+    return out.decode("utf-8", "replace").strip()
+
+
+def git_common_dir(repo_root: str, timeout: float = 4.0) -> str:
+    if not repo_root or not os.path.isdir(repo_root):
+        return ""
+    rc, out = _run_git(repo_root, ["rev-parse", "--git-common-dir"], timeout=timeout)
+    if rc != 0:
+        return ""
+    raw = out.decode("utf-8", "replace").strip()
+    if not raw:
+        return ""
+    return _norm_compare(raw, repo_root)
+
+
+def git_ref_reflog_count(repo_root: str, ref_name: str = "HEAD", timeout: float = 4.0) -> int:
+    if not repo_root or not os.path.isdir(repo_root) or not ref_name:
+        return -1
+    rc, out = _run_git(repo_root, ["rev-list", "--walk-reflogs", "--count", ref_name], timeout=timeout)
+    if rc != 0:
+        return -1
+    txt = out.decode("utf-8", "replace").strip()
+    return int(txt) if txt.isdigit() else -1
+
+
+def git_reflog_count(repo_root: str, timeout: float = 4.0) -> int:
+    return git_ref_reflog_count(repo_root, "HEAD", timeout=timeout)
+
+
+def _git_dir_norm(repo_root: str, timeout: float = 4.0) -> str:
+    if not repo_root or not os.path.isdir(repo_root):
+        return ""
+    rc, out = _run_git(repo_root, ["rev-parse", "--git-dir"], timeout=timeout)
+    if rc != 0:
+        return ""
+    raw = out.decode("utf-8", "replace").strip()
+    return _norm_compare(raw, repo_root) if raw else ""
+
+
+def _dotgit_identity(repo_root: str) -> str:
+    """Return stable filesystem identity of `<repo_root>/.git` across Windows, Linux, and macOS (R7/R8).
+
+    On POSIX, `st_ctime_ns` of a `.git` directory changes on every git write inside `.git/`
+    (index.lock, FETCH_HEAD, ORIG_HEAD, etc.), so directories never hash POSIX `st_ctime_ns`.
+    Linked worktree `.git` regular files are never modified in place by normal git operations.
+    """
+    if not repo_root:
+        return ""
+    try:
+        st = os.stat(os.path.join(repo_root, ".git"))
+        if stat.S_ISDIR(st.st_mode):
+            if os.name == "nt":
+                return f"dir:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
+            birth = getattr(st, "st_birthtime_ns", None)
+            if isinstance(birth, int):
+                return f"dir:{st.st_dev}:{st.st_ino}:{birth}"
+            return f"dir:{st.st_dev}:{st.st_ino}"
+        return f"file:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
+    except Exception:
+        return ""
+
+
+def _reflog_prefix_digest(
+    repo_root: str,
+    ref_name: str,
+    count: int,
+    timeout: float = 4.0,
+) -> str:
+    """Return SHA-256 of the oldest `count` raw reflog lines for `ref_name` (R7 HIGH-2)."""
+    if not repo_root or not ref_name or count <= 0:
+        return ""
+    rc, out = _run_git(repo_root, ["rev-parse", "--git-path", f"logs/{ref_name}"], timeout=timeout)
+    if rc != 0:
+        return "__ERROR__"
+    raw_p = out.decode("utf-8", "replace").strip()
+    if not raw_p:
+        return "__ERROR__"
+    log_path = Path(repo_root) / raw_p
+    try:
+        if not log_path.is_file():
+            return "__ERROR__"
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if len(lines) < count:
+            return "__ERROR__"
+        return hashlib.sha256("\n".join(lines[:count]).encode("utf-8")).hexdigest()
+    except Exception:
+        return "__ERROR__"
+
+
+def _git_root_for_file(
+    abs_p: str,
+    cache: dict[str, str],
+    timeout: float = 4.0,
+) -> str:
+    """Resolve the exact enclosing git worktree/repo root for abs_p (distinguishing nested worktrees)."""
+    cur = os.path.dirname(abs_p)
+    while cur and not os.path.isdir(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return ""
+        cur = parent
+    if not cur:
+        return ""
+    key = cur.lower() if os.name == "nt" else cur
+    if key not in cache:
+        root = git_repo_root(cur, timeout=timeout)
+        cache[key] = _resolve_abs(root) if root else ""
+    return cache[key]
+
+
+def _parse_porcelain_z(raw: bytes) -> list[str]:
+    paths: list[str] = []
+    if not raw:
+        return paths
+    tokens = raw.split(b"\x00")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        if not tok or len(tok) < 4:
+            continue
+        status = tok[:2].decode("ascii", "replace")
+        p = tok[3:].decode("utf-8", "replace")
+        if p:
+            paths.append(_norm_posix(p))
+        if "R" in status or "C" in status:
+            if i < len(tokens):
+                orig = tokens[i].decode("utf-8", "replace")
+                i += 1
+                if orig:
+                    paths.append(_norm_posix(orig))
+    return paths
+
+
+def _parse_nul_paths(raw: bytes) -> list[str]:
+    if not raw:
+        return []
+    return [_norm_posix(t.decode("utf-8", "replace")) for t in raw.split(b"\x00") if t]
+
+
+def snapshot_git_baseline(
+    cwd: str,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    root = git_repo_root(cwd, timeout=timeout)
+    if not root:
+        return {"repo_root": "", "common_dir": "", "head": "", "reflog_count": -1, "dirty_hashes": {}, "git_ok": False}
+
+    rc_head, out_head = _run_git(root, ["rev-parse", "HEAD"], timeout=timeout)
+    head = out_head.decode("utf-8", "replace").strip() if rc_head == 0 else ""
+    reflog_cnt = git_reflog_count(root, timeout=timeout) if head else 0
+    reflog_prefix = _reflog_prefix_digest(root, "HEAD", reflog_cnt, timeout=timeout) if reflog_cnt > 0 else ""
+    if reflog_prefix == "__ERROR__":
+        reflog_prefix = ""
+    common = git_common_dir(root, timeout=timeout)
+    gdir = _git_dir_norm(root, timeout=timeout)
+    dotgit_id = _dotgit_identity(root)
+
+    rc_st, out_st = _run_git(root, ["status", "--porcelain=v1", "-z", "-uall"], timeout=timeout)
+    dirty_paths = _parse_porcelain_z(out_st) if rc_st == 0 else []
+    git_ok = (rc_st == 0) and (rc_head != -1)
+
+    dirty_hashes: dict[str, str] = {}
+    root_path = Path(root)
+    for rel in dirty_paths:
+        if is_ignored_path(rel, settings, artifact_dir, base_dir=root):
+            continue
+        dirty_hashes[rel] = file_sha256(root_path / rel)
+
+    return {
+        "repo_root": root,
+        "common_dir": common,
+        "git_dir": gdir,
+        "dotgit_id": dotgit_id,
+        "head": head,
+        "reflog_count": reflog_cnt,
+        "reflog_prefix_sha": reflog_prefix,
+        "dirty_hashes": dirty_hashes,
+        "git_ok": git_ok,
+    }
+
+
+def _git_named_remotes(repo_root: str, timeout: float = 4.0) -> set[str]:
+    rc, out = _run_git(repo_root, ["remote"], timeout=timeout)
+    if rc != 0:
+        return set()
+    return {ln.strip() for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()}
+
+
+_GIT_PULL_VALUE_FLAGS = {
+    "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--negotiation-tip",
+    "--negotiation-restrict", "--negotiation-include", "--server-option", "-o",
+    "--upload-pack", "-s", "--strategy", "-X", "--strategy-option", "--cleanup",
+    "--refmap",
+}
+
+
+def _is_remote_ff_reflog_subject(repo_root: str, subj: str, timeout: float = 4.0) -> bool:
+    """Return True if a reflog subject represents a fast-forward pull or remote-tracking merge.
+
+    Rejects local filesystem / `.` pulls (e.g. `git pull --ff-only . local-branch`).
+    """
+    stripped = subj.strip()
+    low = stripped.lower()
+    if not low.endswith(": fast-forward"):
+        return False
+    if low.startswith("pull"):
+        prefix = stripped[: -len(": fast-forward")].strip()
+        try:
+            tokens = _split_shell_tokens(prefix)
+        except ValueError:
+            return False
+        if not tokens or tokens[0].lower() != "pull":
+            return False
+        pos_args: list[str] = []
+        i = 1
+        after_ddash = False
+        while i < len(tokens):
+            t = tokens[i]
+            if not after_ddash and t == "--":
+                after_ddash = True
+                i += 1
+                continue
+            if not after_ddash and t.startswith("-"):
+                if t in _GIT_PULL_VALUE_FLAGS and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            pos_args.append(t)
+            i += 1
+
+        remotes = _git_named_remotes(repo_root, timeout=timeout)
+        if not remotes:
+            return False
+        if pos_args:
+            # Explicit repository argument MUST be a configured named remote (not `.`, path, or URL).
+            return pos_args[0] in remotes
+        # Implicit remote (`git pull` / `git pull --ff-only`): verify current branch's configured remote.
+        rc_b, out_b = _run_git(repo_root, ["symbolic-ref", "--short", "HEAD"], timeout=timeout)
+        if rc_b != 0:
+            return False
+        branch = out_b.decode("utf-8", "replace").strip()
+        if not branch:
+            return False
+        rc_r, out_r = _run_git(repo_root, ["config", "--get", f"branch.{branch}.remote"], timeout=timeout)
+        if rc_r != 0:
+            return False
+        cfg_remote = out_r.decode("utf-8", "replace").strip()
+        return cfg_remote in remotes
+
+    if low.startswith("merge "):
+        # e.g. "merge origin/master: Fast-forward" or "merge refs/remotes/origin/master: Fast-forward"
+        rest = stripped[len("merge "):].split(":", 1)[0].strip()
+        if rest.startswith("refs/remotes/"):
+            rest = rest[len("refs/remotes/"):]
+        if not rest:
+            return False
+        rc, _ = _run_git(repo_root, ["show-ref", "--verify", "--quiet", f"refs/remotes/{rest}"], timeout=timeout)
+        return rc == 0
+    return False
+
+
+def _is_clean_remote_ff_pull(
+    repo_root: str,
+    pass_head: str,
+    cur_head: str,
+    pass_reflog_count: int = -1,
+    timeout: float = 4.0,
+) -> bool:
+    """Return True only when EVERY reflog move since pass_reflog_count was a remote fast-forward pull/merge."""
+    if not repo_root or not pass_head or not cur_head or cur_head == pass_head:
+        return False
+    if pass_reflog_count < 0:
+        return False
+
+    rc_anc, _ = _run_git(repo_root, ["merge-base", "--is-ancestor", pass_head, cur_head], timeout=timeout)
+    if rc_anc != 0:
+        return False
+
+    rc_rem, out_rem = _run_git(repo_root, ["branch", "-r", "--contains", cur_head], timeout=timeout)
+    if rc_rem != 0 or not out_rem.decode("utf-8", "replace").strip():
+        return False
+
+    cur_reflog_count = git_reflog_count(repo_root, timeout=timeout)
+    delta = cur_reflog_count - pass_reflog_count
+    if cur_reflog_count < 0 or delta <= 0 or delta > 200:
+        return False
+
+    rc_ref, out_ref = _run_git(
+        repo_root, ["reflog", "--format=%H%x09%gs", "-n", str(delta + 1), "HEAD"], timeout=timeout
+    )
+    if rc_ref != 0:
+        return False
+
+    lines = [ln for ln in out_ref.decode("utf-8", "replace").splitlines() if ln.strip()]
+    if len(lines) < delta + 1:
+        return False
+
+    anchor_parts = lines[delta].split("\t", 1)
+    if not anchor_parts or anchor_parts[0].strip() != pass_head:
+        return False
+
+    first_parts = lines[0].split("\t", 1)
+    if not first_parts or first_parts[0].strip() != cur_head:
+        return False
+
+    for ln in lines[:delta]:
+        parts = ln.split("\t", 1)
+        if len(parts) != 2:
+            return False
+        if not _is_remote_ff_reflog_subject(repo_root, parts[1], timeout=timeout):
+            return False
+    return True
+
+
+_REBASE_ONTO_RE = re.compile(
+    r"^(?:rebase|pull\b).*?\(finish\):\s+\S+\s+onto\s+([0-9a-fA-F]{7,40})$",
+    re.IGNORECASE,
+)
+_REBASE_START_RE = re.compile(
+    r"^(?:rebase|pull\b).*?\(start\):\s+checkout\s+(\S+)$",
+    re.IGNORECASE,
+)
+_REBASE_STEP_RE = re.compile(
+    r"^(?:rebase|pull\b).*?\((?:start|pick|finish)\):",
+    re.IGNORECASE,
+)
+_REBASE_PICK_RE = re.compile(
+    r"^(?:rebase|pull\b).*?\(pick\):",
+    re.IGNORECASE,
+)
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _blob_matches_reviewed(
+    repo_root: str,
+    rev: str,
+    rel: str,
+    reviewed_rel_hashes: dict[str, str],
+    timeout: float = 4.0,
+) -> bool:
+    """Return True only when `rev:rel` matches `reviewed_rel_hashes[rel]` byte-for-byte."""
+    if rel not in reviewed_rel_hashes:
+        return False
+    expected = reviewed_rel_hashes[rel]
+    rc_b, out_b = _run_git(repo_root, ["show", f"{rev}:{rel}"], timeout=timeout)
+    if rc_b == 0:
+        blob_sha = hashlib.sha256(out_b).hexdigest()
+        if blob_sha == expected:
+            return True
+        if os.name == "nt" and b"\r\n" not in out_b:
+            if hashlib.sha256(out_b.replace(b"\n", b"\r\n")).hexdigest() == expected:
+                return True
+        return False
+    if rc_b == -1:
+        # Git timeout/error -> fail closed.
+        return False
+    # File absent at `rev`: only matches if it was explicitly reviewed as deleted.
+    return expected == "__DELETED__"
+
+
+def _blob_matches_rev(
+    repo_root: str,
+    rev_a: str,
+    rev_b: str,
+    rel: str,
+    timeout: float = 4.0,
+) -> bool:
+    """Return True iff `rev_a:rel` and `rev_b:rel` have identical git object IDs (or both absent)."""
+    rc_a, out_a = _run_git(repo_root, ["rev-parse", "--verify", f"{rev_a}:{rel}"], timeout=timeout)
+    rc_b, out_b = _run_git(repo_root, ["rev-parse", "--verify", f"{rev_b}:{rel}"], timeout=timeout)
+    if rc_a == -1 or rc_b == -1:
+        return False
+    if rc_a != 0 and rc_b != 0:
+        return True
+    if rc_a != 0 or rc_b != 0:
+        return False
+    return out_a.decode("utf-8", "replace").strip() == out_b.decode("utf-8", "replace").strip()
+
+
+def _is_verified_remote_rebase_start(
+    repo_root: str,
+    subj: str,
+    sha: str,
+    timeout: float = 4.0,
+) -> bool:
+    """Return True iff `subj` is a rebase/pull (start) checkout targeting a verified remote commit."""
+    m_start = _REBASE_START_RE.match(subj)
+    if not m_start or not sha:
+        return False
+    remote_target = m_start.group(1).strip()
+    if not _HEX_SHA_RE.match(remote_target):
+        if remote_target.startswith("refs/remotes/"):
+            remote_target = remote_target[len("refs/remotes/"):]
+        if not remote_target:
+            return False
+        rc_v, _ = _run_git(
+            repo_root,
+            ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote_target}"],
+            timeout=timeout,
+        )
+        if rc_v != 0:
+            return False
+    rc_rem, out_rem = _run_git(repo_root, ["branch", "-r", "--contains", sha], timeout=timeout)
+    return rc_rem == 0 and bool(out_rem.decode("utf-8", "replace").strip())
+
+
+def _reflog_blob_marker(repo_root: str, rev: str, rel: str, timeout: float = 4.0) -> str:
+    rc_h, out_h = _run_git(repo_root, ["rev-parse", "--verify", f"{rev}:{rel}"], timeout=timeout)
+    if rc_h == 0:
+        oid = out_h.decode("utf-8", "replace").strip()
+        if oid:
+            return f"reflogblob:{oid}"
+    return f"reflogrev:{rev}"
+
+
+def _commit_patch_id(
+    repo_root: str,
+    parent_rev: str,
+    commit_rev: str,
+    timeout: float = 4.0,
+) -> str | None:
+    """Compute stable git patch-id for `parent_rev..commit_rev`. Returns None on git error/timeout."""
+    rc_d, diff_bytes = _run_git(
+        repo_root, ["diff-tree", "-p", "--binary", parent_rev, commit_rev], timeout=timeout
+    )
+    if rc_d != 0:
+        return None
+    if not diff_bytes.strip():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_root, "patch-id", "--stable"],
+            input=diff_bytes,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        toks = proc.stdout.decode("utf-8", "replace").strip().split()
+        return toks[0] if toks else ""
+    except Exception:
+        return None
+
+
+def _collect_allowed_rebase_patch_ids(
+    repo_root: str,
+    pass_head: str,
+    onto_shas: list[str],
+    verified_commit_pairs: list[tuple[str, str]],
+    timeout: float = 4.0,
+) -> set[str] | None:
+    """Collect exact `git patch-id --stable` values for commits legitimately on the branch at PASS or verified post-PASS."""
+    allowed: set[str] = set()
+    seen_commits: set[str] = set()
+    for onto_sha in onto_shas:
+        if not onto_sha:
+            continue
+        rc_mb, out_mb = _run_git(repo_root, ["merge-base", pass_head, onto_sha], timeout=timeout)
+        if rc_mb != 0:
+            return None
+        mb = out_mb.decode("utf-8", "replace").strip()
+        if not mb:
+            return None
+        rc_rl, out_rl = _run_git(repo_root, ["rev-list", "--reverse", f"{mb}..{pass_head}"], timeout=timeout)
+        if rc_rl != 0:
+            return None
+        commits = [c.strip() for c in out_rl.decode("utf-8", "replace").splitlines() if c.strip()]
+        if len(commits) > 200:
+            return None
+        for c in commits:
+            if c in seen_commits:
+                continue
+            seen_commits.add(c)
+            rc_p, out_p = _run_git(repo_root, ["rev-parse", "--verify", f"{c}^"], timeout=timeout)
+            if rc_p == -1:
+                return None
+            parent = out_p.decode("utf-8", "replace").strip() if rc_p == 0 else EMPTY_TREE_SHA
+            pid = _commit_patch_id(repo_root, parent, c, timeout=timeout)
+            if pid is None:
+                return None
+            if pid:
+                allowed.add(pid)
+    for prev_sha, sha in verified_commit_pairs:
+        pid = _commit_patch_id(repo_root, prev_sha, sha, timeout=timeout)
+        if pid is None:
+            return None
+        if pid:
+            allowed.add(pid)
+    return allowed
+
+
+def _pre_pass_pr_files(
+    repo_root: str,
+    pass_head: str,
+    diff_base: str,
+    timeout: float = 4.0,
+) -> set[str] | None:
+    """Return paths already modified on the branch before PASS (`merge-base(pass_head, diff_base)..pass_head`).
+
+    Returns None on transient git errors so callers fail closed (R9 MEDIUM-1).
+    """
+    if not repo_root or not pass_head or not diff_base or diff_base == pass_head:
+        return set()
+    rc_mb, out_mb = _run_git(repo_root, ["merge-base", pass_head, diff_base], timeout=timeout)
+    if rc_mb != 0:
+        return None
+    mb = out_mb.decode("utf-8", "replace").strip()
+    if not mb:
+        return None
+    if mb == pass_head:
+        return set()
+    rc_d, out_d = _run_git(repo_root, ["diff", "--name-only", "-z", mb, pass_head], timeout=timeout)
+    if rc_d != 0:
+        return None
+    return set(_parse_nul_paths(out_d))
+
+
+def _verify_repo_identity(
+    repo_root: str,
+    snap: dict[str, Any],
+    timeout: float = 4.0,
+) -> bool:
+    """Verify `.git` inode/ctime and git_dir match the recorded snapshot (detects worktree recreate; R7 HIGH-2)."""
+    exp_dotgit = str(snap.get("dotgit_id") or "")
+    if exp_dotgit:
+        cur_dotgit = _dotgit_identity(repo_root)
+        if not cur_dotgit or cur_dotgit != exp_dotgit:
+            return False
+    exp_gdir = str(snap.get("git_dir") or "")
+    if exp_gdir:
+        cur_gdir = _git_dir_norm(repo_root, timeout=timeout)
+        if not cur_gdir or cur_gdir != exp_gdir:
+            return False
+    return True
+
+
+def _audit_post_pass_reflog_delta(
+    repo_root: str,
+    ref_name: str,
+    pass_head: str,
+    cur_head: str,
+    pass_reflog_count: int,
+    reviewed_rel_hashes: dict[str, str],
+    settings: dict[str, Any],
+    artifact_dir: str,
+    fmt_key: Any,
+    expected_prefix_sha: str = "",
+    timeout: float = 4.0,
+) -> tuple[dict[str, str], bool]:
+    """Audit EVERY reflog transition since PASS (including prefix-digest verification when delta == 0; R6/R7).
+
+    Returns (flagged_code_hashes, ok). If the reflog was truncated/replaced/tampered or git fails, returns ({}, False).
+    """
+    flagged: dict[str, str] = {}
+    if not repo_root or not pass_head or pass_reflog_count < 0:
+        return flagged, True
+
+    cur_reflog_count = git_ref_reflog_count(repo_root, ref_name, timeout=timeout)
+    if cur_reflog_count < 0 or cur_reflog_count < pass_reflog_count:
+        return flagged, False
+    if expected_prefix_sha and pass_reflog_count > 0:
+        cur_prefix = _reflog_prefix_digest(repo_root, ref_name, pass_reflog_count, timeout=timeout)
+        if not cur_prefix or cur_prefix == "__ERROR__" or cur_prefix != expected_prefix_sha:
+            return flagged, False
+    delta = cur_reflog_count - pass_reflog_count
+    if delta == 0:
+        if cur_head and cur_head != pass_head:
+            # HEAD moved without any reflog growth -> reflog was tampered/truncated.
+            return flagged, False
+        return flagged, True
+    if delta > 200:
+        return flagged, False
+
+    rc_ref, out_ref = _run_git(
+        repo_root, ["reflog", "--format=%H%x09%gs", "-n", str(delta + 1), ref_name], timeout=timeout
+    )
+    if rc_ref != 0:
+        return flagged, False
+    lines = [ln for ln in out_ref.decode("utf-8", "replace").splitlines() if ln.strip()]
+    if len(lines) < delta + 1:
+        return flagged, False
+
+    anchor_parts = lines[delta].split("\t", 1)
+    if not anchor_parts or anchor_parts[0].strip() != pass_head:
+        return flagged, False
+
+    # Pass 1: collect verified remote rebase onto SHAs and verified post-PASS local commit pairs
+    # so every `(pick)` and `rebase (finish): ... onto <onto>` is authenticated via exact git patch-id (R7 MEDIUM-1).
+    verified_onto_shas: list[str] = []
+    verified_commit_pairs: list[tuple[str, str]] = []
+    for idx, ln in enumerate(lines[:delta]):
+        parts = ln.split("\t", 1)
+        sha_i = parts[0].strip()
+        subj_i = parts[1].strip() if len(parts) > 1 else ""
+        prev_i = lines[idx + 1].split("\t", 1)[0].strip()
+        low_i = subj_i.lower()
+        if not sha_i or not prev_i:
+            return flagged, False
+        if _is_verified_remote_rebase_start(repo_root, subj_i, sha_i, timeout=timeout):
+            if sha_i not in verified_onto_shas:
+                verified_onto_shas.append(sha_i)
+            continue
+        m_onto_i = _REBASE_ONTO_RE.match(subj_i)
+        if m_onto_i:
+            onto_cand = m_onto_i.group(1)
+            rc_rem, out_rem = _run_git(repo_root, ["branch", "-r", "--contains", onto_cand], timeout=timeout)
+            if rc_rem == 0 and out_rem.decode("utf-8", "replace").strip():
+                if onto_cand not in verified_onto_shas:
+                    verified_onto_shas.append(onto_cand)
+            continue
+        if low_i.startswith("commit") and sha_i != prev_i:
+            rc_cd, out_cd = _run_git(repo_root, ["diff", "--name-only", "-z", prev_i, sha_i], timeout=timeout)
+            if rc_cd != 0:
+                return flagged, False
+            all_reviewed = True
+            for rel in sorted(set(_parse_nul_paths(out_cd))):
+                if is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root) or is_doc_file(rel, settings):
+                    continue
+                if not _blob_matches_reviewed(repo_root, sha_i, rel, reviewed_rel_hashes, timeout=timeout):
+                    all_reviewed = False
+                    break
+            if all_reviewed:
+                verified_commit_pairs.append((prev_i, sha_i))
+
+    allowed_pids: set[str] | None = None
+    allowed_pids_loaded = False
+
+    def _get_allowed_pids() -> set[str] | None:
+        nonlocal allowed_pids, allowed_pids_loaded
+        if not allowed_pids_loaded:
+            allowed_pids_loaded = True
+            if verified_onto_shas:
+                allowed_pids = _collect_allowed_rebase_patch_ids(
+                    repo_root, pass_head, verified_onto_shas, verified_commit_pairs, timeout=timeout
+                )
+            else:
+                allowed_pids = set()
+        return allowed_pids
+
+    for idx, ln in enumerate(lines[:delta]):
+        parts = ln.split("\t", 1)
+        sha = parts[0].strip()
+        subj = parts[1].strip() if len(parts) > 1 else ""
+        prev_sha = lines[idx + 1].split("\t", 1)[0].strip()
+        if not sha or not prev_sha:
+            return flagged, False
+        if sha == prev_sha or sha == pass_head:
+            continue
+        if _is_remote_ff_reflog_subject(repo_root, subj, timeout=timeout):
+            continue
+        if _is_verified_remote_rebase_start(repo_root, subj, sha, timeout=timeout):
+            continue
+
+        # Branch-reflog `rebase (finish): refs/heads/<br> onto <onto_sha>`: authenticate every commit in onto..sha by patch-id.
+        m_onto = _REBASE_ONTO_RE.match(subj)
+        if m_onto:
+            onto_sha = m_onto.group(1)
+            rc_rem, out_rem = _run_git(repo_root, ["branch", "-r", "--contains", onto_sha], timeout=timeout)
+            if rc_rem == 0 and out_rem.decode("utf-8", "replace").strip():
+                pids = _get_allowed_pids()
+                if pids is None:
+                    return flagged, False
+                rc_rl, out_rl = _run_git(repo_root, ["rev-list", "--reverse", f"{onto_sha}..{sha}"], timeout=timeout)
+                if rc_rl != 0:
+                    return flagged, False
+                rebased_cs = [c.strip() for c in out_rl.decode("utf-8", "replace").splitlines() if c.strip()]
+                if len(rebased_cs) > 200:
+                    return flagged, False
+                for c in rebased_cs:
+                    rc_p, out_p = _run_git(repo_root, ["rev-parse", "--verify", f"{c}^"], timeout=timeout)
+                    if rc_p == -1:
+                        return flagged, False
+                    c_parent = out_p.decode("utf-8", "replace").strip() if rc_p == 0 else EMPTY_TREE_SHA
+                    rc_cd, out_cd = _run_git(repo_root, ["diff", "--name-only", "-z", c_parent, c], timeout=timeout)
+                    if rc_cd != 0:
+                        return flagged, False
+                    code_rels = [
+                        rel
+                        for rel in sorted(set(_parse_nul_paths(out_cd)))
+                        if not is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root)
+                        and not is_doc_file(rel, settings)
+                    ]
+                    if not code_rels:
+                        continue
+                    pid = _commit_patch_id(repo_root, c_parent, c, timeout=timeout)
+                    if pid is None:
+                        return flagged, False
+                    if pid and pid in pids:
+                        continue
+                    for rel in code_rels:
+                        flagged[fmt_key(rel)] = _reflog_blob_marker(repo_root, c, rel, timeout=timeout)
+                continue
+
+        rc_d, out_d = _run_git(repo_root, ["diff", "--name-only", "-z", prev_sha, sha], timeout=timeout)
+        if rc_d != 0:
+            return flagged, False
+        code_rels = [
+            rel
+            for rel in sorted(set(_parse_nul_paths(out_d)))
+            if not is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root)
+            and not is_doc_file(rel, settings)
+        ]
+        if not code_rels:
+            continue
+
+        # Authenticate every `rebase (pick)` by exact git patch-id (allows clean multi-commit PR rebases
+        # AND blocks `git rebase --apply --continue` conflict smuggling; R7 MEDIUM-1).
+        if _REBASE_PICK_RE.match(subj):
+            pids = _get_allowed_pids()
+            if pids is None:
+                return flagged, False
+            pid = _commit_patch_id(repo_root, prev_sha, sha, timeout=timeout)
+            if pid is None:
+                return flagged, False
+            if pid and pid in pids:
+                continue
+            for rel in code_rels:
+                flagged[fmt_key(rel)] = _reflog_blob_marker(repo_root, sha, rel, timeout=timeout)
+            continue
+
+        for rel in code_rels:
+            if _blob_matches_reviewed(repo_root, sha, rel, reviewed_rel_hashes, timeout=timeout):
+                continue
+            flagged[fmt_key(rel)] = _reflog_blob_marker(repo_root, sha, rel, timeout=timeout)
+
+    return flagged, True
+
+
+def _audit_pre_pass_reflog_delta(
+    repo_root: str,
+    ref_name: str,
+    base_head: str,
+    cur_head: str,
+    base_reflog_count: int,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    fmt_key: Any,
+    expected_prefix_sha: str = "",
+    timeout: float = 4.0,
+) -> tuple[dict[str, str], bool]:
+    """Audit EVERY non-remote-FF reflog transition since turn/worktree baseline (blocks commit+push+reset & reflog replacement; R6/R7).
+
+    Returns (flagged_code_hashes, ok). Fails closed if reflog was truncated/replaced/tampered or git fails.
+    """
+    flagged: dict[str, str] = {}
+    if not repo_root or not base_head or base_reflog_count < 0:
+        return flagged, True
+
+    cur_reflog_count = git_ref_reflog_count(repo_root, ref_name, timeout=timeout)
+    if cur_reflog_count < 0 or cur_reflog_count < base_reflog_count:
+        return flagged, False
+    if expected_prefix_sha and base_reflog_count > 0:
+        cur_prefix = _reflog_prefix_digest(repo_root, ref_name, base_reflog_count, timeout=timeout)
+        if not cur_prefix or cur_prefix == "__ERROR__" or cur_prefix != expected_prefix_sha:
+            return flagged, False
+    delta = cur_reflog_count - base_reflog_count
+    if delta == 0:
+        if cur_head and cur_head != base_head:
+            return flagged, False
+        return flagged, True
+    if delta > 200:
+        return flagged, False
+
+    rc_ref, out_ref = _run_git(
+        repo_root, ["reflog", "--format=%H%x09%gs", "-n", str(delta + 1), ref_name], timeout=timeout
+    )
+    if rc_ref != 0:
+        return flagged, False
+    lines = [ln for ln in out_ref.decode("utf-8", "replace").splitlines() if ln.strip()]
+    if len(lines) < delta + 1:
+        return flagged, False
+
+    anchor_parts = lines[delta].split("\t", 1)
+    if not anchor_parts or anchor_parts[0].strip() != base_head:
+        return flagged, False
+
+    for idx, ln in enumerate(lines[:delta]):
+        parts = ln.split("\t", 1)
+        sha = parts[0].strip()
+        subj = parts[1].strip() if len(parts) > 1 else ""
+        prev_sha = lines[idx + 1].split("\t", 1)[0].strip()
+        if not sha or not prev_sha:
+            return flagged, False
+        if sha == prev_sha or sha == base_head:
+            continue
+        if _is_remote_ff_reflog_subject(repo_root, subj, timeout=timeout):
+            continue
+        rc_d, out_d = _run_git(repo_root, ["diff", "--name-only", "-z", prev_sha, sha], timeout=timeout)
+        if rc_d != 0:
+            return flagged, False
+        for rel in sorted(set(_parse_nul_paths(out_d))):
+            if is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root) or is_doc_file(rel, settings):
+                continue
+            flagged[fmt_key(rel)] = _reflog_blob_marker(repo_root, sha, rel, timeout=timeout)
+
+    return flagged, True
+
+
+def _effective_rebase_diff_base(
+    repo_root: str,
+    ref_name: str,
+    pass_head: str,
+    cur_head: str,
+    reviewed_rel_hashes: dict[str, str],
+    settings: dict[str, Any],
+    artifact_dir: str,
+    pass_reflog_count: int = -1,
+    timeout: float = 4.0,
+) -> str:
+    """Return remote rebase `onto` SHA if ref_name cleanly rebased onto a remote upstream commit.
+
+    Pinned strictly to `pass_reflog_count`, rejects any checkout/reset/cherry-pick/conflict-continue
+    entry, verifies every post-PASS `commit*` transition touched strictly reviewed files, AND
+    authenticates every `rebase (pick)` (and `onto..sha` commit) by exact `git patch-id --stable`
+    (supporting clean multi-commit PR rebases while blocking `--apply --continue` smuggling; R7 MEDIUM-1).
+    """
+    if not repo_root or not pass_head or not cur_head or cur_head == pass_head:
+        return pass_head
+    if pass_reflog_count < 0:
+        return pass_head
+
+    cur_reflog_count = git_ref_reflog_count(repo_root, ref_name, timeout=timeout)
+    delta = cur_reflog_count - pass_reflog_count
+    if cur_reflog_count < 0 or delta <= 0 or delta > 200:
+        return pass_head
+
+    rc_ref, out_ref = _run_git(
+        repo_root, ["reflog", "--format=%H%x09%gs", "-n", str(delta + 1), ref_name], timeout=timeout
+    )
+    if rc_ref != 0:
+        return pass_head
+    lines = [ln for ln in out_ref.decode("utf-8", "replace").splitlines() if ln.strip()]
+    if len(lines) < delta + 1:
+        return pass_head
+
+    anchor_parts = lines[delta].split("\t", 1)
+    if not anchor_parts or anchor_parts[0].strip() != pass_head:
+        return pass_head
+
+    # Scan the ENTIRE exact delta window (never break early on sha == pass_head).
+    onto_sha = ""
+    all_onto_shas: list[str] = []
+    local_commit_shas: set[str] = set()
+    verified_commit_pairs: list[tuple[str, str]] = []
+    pick_pairs: list[tuple[str, str]] = []
+    onto_finish_pairs: list[tuple[str, str]] = []
+
+    for idx, ln in enumerate(lines[:delta]):
+        parts = ln.split("\t", 1)
+        sha = parts[0].strip()
+        subj = parts[1].strip() if len(parts) > 1 else ""
+        low = subj.lower()
+        prev_sha = lines[idx + 1].split("\t", 1)[0].strip()
+
+        m_onto = _REBASE_ONTO_RE.match(subj)
+        m_start = _REBASE_START_RE.match(subj)
+        if m_onto:
+            cand = m_onto.group(1)
+            if not onto_sha:
+                onto_sha = cand
+            if cand not in all_onto_shas:
+                all_onto_shas.append(cand)
+            onto_finish_pairs.append((cand, sha))
+            continue
+        if m_start:
+            remote_target = m_start.group(1).strip()
+            valid_start = False
+            if _HEX_SHA_RE.match(remote_target):
+                valid_start = True
+            else:
+                if remote_target.startswith("refs/remotes/"):
+                    remote_target = remote_target[len("refs/remotes/"):]
+                if remote_target:
+                    rc_v, _ = _run_git(
+                        repo_root,
+                        ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote_target}"],
+                        timeout=timeout,
+                    )
+                    if rc_v == 0:
+                        valid_start = True
+            if valid_start:
+                if not onto_sha:
+                    onto_sha = sha
+                if sha not in all_onto_shas:
+                    all_onto_shas.append(sha)
+            continue
+        if _REBASE_PICK_RE.match(subj):
+            if not prev_sha:
+                return pass_head
+            pick_pairs.append((prev_sha, sha))
+            continue
+        if _REBASE_STEP_RE.match(subj):
+            continue
+        if low.startswith("commit"):
+            # Verify EVERY post-PASS local commit touched ONLY reviewed files with exact reviewed bytes (R5 HIGH-3).
+            if not prev_sha:
+                return pass_head
+            rc_cd, out_cd = _run_git(
+                repo_root, ["diff", "--name-only", "-z", prev_sha, sha], timeout=timeout
+            )
+            if rc_cd != 0:
+                return pass_head
+            for rel in sorted(set(_parse_nul_paths(out_cd))):
+                if is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root) or is_doc_file(rel, settings):
+                    continue
+                if not _blob_matches_reviewed(repo_root, sha, rel, reviewed_rel_hashes, timeout=timeout):
+                    return pass_head
+            local_commit_shas.add(sha)
+            if sha != prev_sha:
+                verified_commit_pairs.append((prev_sha, sha))
+            continue
+        if _is_remote_ff_reflog_subject(repo_root, subj, timeout=timeout):
+            continue
+        # Reject checkout:, reset:, cherry-pick:, rebase (continue/edit/squash/fixup/skip), local merges, etc.
+        return pass_head
+
+    if not onto_sha or onto_sha in local_commit_shas:
+        return pass_head
+    rc_mb, out_mb = _run_git(repo_root, ["merge-base", pass_head, onto_sha], timeout=timeout)
+    if rc_mb != 0 or not out_mb.decode("utf-8", "replace").strip():
+        return pass_head
+    rc_a2, _ = _run_git(repo_root, ["merge-base", "--is-ancestor", onto_sha, cur_head], timeout=timeout)
+    if rc_a2 != 0:
+        return pass_head
+    rc_rem, out_rem = _run_git(repo_root, ["branch", "-r", "--contains", onto_sha], timeout=timeout)
+    if rc_rem != 0 or not out_rem.decode("utf-8", "replace").strip():
+        return pass_head
+
+    # Authenticate every `(pick)` and `rebase (finish): ... onto <onto>` commit via exact patch-id (R7 MEDIUM-1).
+    if pick_pairs or onto_finish_pairs:
+        allowed_pids = _collect_allowed_rebase_patch_ids(
+            repo_root, pass_head, all_onto_shas or [onto_sha], verified_commit_pairs, timeout=timeout
+        )
+        if allowed_pids is None:
+            return pass_head
+        for p_prev, p_sha in pick_pairs:
+            rc_pd, out_pd = _run_git(repo_root, ["diff", "--name-only", "-z", p_prev, p_sha], timeout=timeout)
+            if rc_pd != 0:
+                return pass_head
+            has_code = any(
+                not is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root)
+                and not is_doc_file(rel, settings)
+                for rel in set(_parse_nul_paths(out_pd))
+            )
+            if not has_code:
+                continue
+            pid = _commit_patch_id(repo_root, p_prev, p_sha, timeout=timeout)
+            if not pid or pid not in allowed_pids:
+                return pass_head
+        for o_sha, f_sha in onto_finish_pairs:
+            rc_rl, out_rl = _run_git(repo_root, ["rev-list", "--reverse", f"{o_sha}..{f_sha}"], timeout=timeout)
+            if rc_rl != 0:
+                return pass_head
+            rebased_cs = [c.strip() for c in out_rl.decode("utf-8", "replace").splitlines() if c.strip()]
+            if len(rebased_cs) > 200:
+                return pass_head
+            for c in rebased_cs:
+                rc_p, out_p = _run_git(repo_root, ["rev-parse", "--verify", f"{c}^"], timeout=timeout)
+                if rc_p == -1:
+                    return pass_head
+                c_parent = out_p.decode("utf-8", "replace").strip() if rc_p == 0 else EMPTY_TREE_SHA
+                rc_cd, out_cd = _run_git(repo_root, ["diff", "--name-only", "-z", c_parent, c], timeout=timeout)
+                if rc_cd != 0:
+                    return pass_head
+                has_code = any(
+                    not is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root)
+                    and not is_doc_file(rel, settings)
+                    for rel in set(_parse_nul_paths(out_cd))
+                )
+                if not has_code:
+                    continue
+                pid = _commit_patch_id(repo_root, c_parent, c, timeout=timeout)
+                if not pid or pid not in allowed_pids:
+                    return pass_head
+
+    return onto_sha
+
+
+def _check_git_repo_post_pass(
+    repo_seal: dict[str, Any],
+    reviewed_rel_hashes: dict[str, str],
+    settings: dict[str, Any],
+    artifact_dir: str,
+    key_prefix: str = "",
+    git_timeout: float = 8.0,
+) -> tuple[dict[str, str], list[str], bool]:
+    """Check one git repo/worktree for unreviewed code changes after a PASS seal.
+
+    Returns (post_code_hashes, post_doc_files, git_ok).
+    If the repo/worktree directory no longer exists (e.g. removed via `git worktree remove`),
+    returns ({}, [], True) cleanly.
+    """
+    repo_root = str(repo_seal.get("repo_root") or "")
+    if not repo_root or not os.path.isdir(repo_root):
+        return {}, [], True
+
+    pass_head = str(repo_seal.get("head") or "")
+    pass_reflog_raw = repo_seal.get("reflog_count", -1)
+    pass_reflog_count = pass_reflog_raw if isinstance(pass_reflog_raw, int) and not isinstance(pass_reflog_raw, bool) else -1
+    pass_prefix_sha = str(repo_seal.get("reflog_prefix_sha") or "")
+    pass_dirty: dict[str, str] = repo_seal.get("dirty_hashes") or {}
+    root_path = Path(repo_root)
+
+    if not _verify_repo_identity(repo_root, repo_seal, timeout=git_timeout):
+        return {}, [], False
+
+    rc_head, out_head = _run_git(repo_root, ["rev-parse", "HEAD"], timeout=git_timeout)
+    if rc_head == -1 or (pass_head and rc_head != 0):
+        return {}, [], False
+    cur_head = out_head.decode("utf-8", "replace").strip() if rc_head == 0 else ""
+
+    rc_st, out_st = _run_git(
+        repo_root, ["status", "--porcelain=v1", "-z", "-uall"], timeout=git_timeout
+    )
+    if rc_st != 0:
+        return {}, [], False
+
+    cur_dirty_paths = _parse_porcelain_z(out_st)
+    cur_dirty_set = set(cur_dirty_paths)
+    post_code: dict[str, str] = {}
+    post_docs: list[str] = []
+
+    def _fmt_key(rel: str) -> str:
+        return _norm_posix(f"{key_prefix}/{rel}") if key_prefix else rel
+
+    # 1. Uncommitted dirty/untracked changes since PASS.
+    for rel in sorted(cur_dirty_set):
+        if is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root):
+            continue
+        cur_hash = file_sha256(root_path / rel)
+        if rel in pass_dirty and cur_hash == pass_dirty[rel]:
+            # Untouched pre-PASS dirty file (remains identical even if HEAD moved on other files).
+            continue
+        if is_doc_file(rel, settings):
+            post_docs.append(_fmt_key(rel))
+        else:
+            post_code[_fmt_key(rel)] = cur_hash
+
+    # 1b. Detect post-PASS shell deletion of reviewed untracked files (`rm`) or revert/reset
+    # of reviewed tracked files (`git checkout --` / `git restore` / `git reset --hard`).
+    # Clean `git add && git commit` preserves exact bytes on disk (cur_hash == expected_hash).
+    for rel, expected_hash in sorted(pass_dirty.items()):
+        if rel in cur_dirty_set:
+            continue
+        if is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root) or is_doc_file(rel, settings):
+            continue
+        if rel not in reviewed_rel_hashes:
+            continue
+        cur_hash = file_sha256(root_path / rel)
+        if cur_hash != expected_hash:
+            post_code[_fmt_key(rel)] = cur_hash
+
+    # 2. Committed changes between pass_head and cur_head (if HEAD moved).
+    if cur_head and cur_head != pass_head:
+        clean_ff_pull = _is_clean_remote_ff_pull(
+            repo_root, pass_head, cur_head, pass_reflog_count=pass_reflog_count, timeout=git_timeout
+        )
+        if pass_head:
+            diff_base = (
+                pass_head
+                if clean_ff_pull
+                else _effective_rebase_diff_base(
+                    repo_root,
+                    "HEAD",
+                    pass_head,
+                    cur_head,
+                    reviewed_rel_hashes,
+                    settings,
+                    artifact_dir,
+                    pass_reflog_count=pass_reflog_count,
+                    timeout=git_timeout,
+                )
+            )
+        else:
+            diff_base = EMPTY_TREE_SHA
+        rc_d, out_d = _run_git(
+            repo_root, ["diff", "--name-only", "-z", diff_base, cur_head], timeout=git_timeout
+        )
+        if rc_d != 0:
+            return post_code, post_docs, False
+        pre_turn_pr_files = (
+            _pre_pass_pr_files(repo_root, pass_head, diff_base, timeout=git_timeout)
+            if (pass_head and diff_base != pass_head)
+            else set()
+        )
+        if pre_turn_pr_files is None:
+            return post_code, post_docs, False
+        for rel in sorted(set(_parse_nul_paths(out_d))):
+            if is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root):
+                continue
+            if is_doc_file(rel, settings):
+                k = _fmt_key(rel)
+                if k not in post_docs:
+                    post_docs.append(k)
+                continue
+            cur_hash = file_sha256(root_path / rel)
+            if rel in reviewed_rel_hashes:
+                if cur_hash == reviewed_rel_hashes[rel]:
+                    # Byte-for-byte identical to the reviewed content (clean commit / merge / rebase).
+                    continue
+                # Reviewed file diverged after PASS (e.g. post-PASS conflict resolution / shell edit)
+                # — MUST re-review even if pulled via clean remote fast-forward!
+                post_code[_fmt_key(rel)] = cur_hash
+                continue
+            if clean_ff_pull:
+                # Non-reviewed file brought in strictly by a clean remote fast-forward pull/merge
+                # (e.g. a colleague's concurrent PR on origin/master).
+                continue
+            if (
+                pre_turn_pr_files
+                and rel in pre_turn_pr_files
+                and _blob_matches_reviewed(repo_root, pass_head, rel, {rel: cur_hash}, timeout=git_timeout)
+            ):
+                # Untouched pre-turn PR file cleanly carried across a verified patch-id rebase (R7 MEDIUM-1).
+                continue
+            post_code[_fmt_key(rel)] = cur_hash
+
+        # Anti-bypass invariant (R3 HIGH-3 / R8 HIGH-3): when rebased onto remote `onto_sha` (diff_base != pass_head),
+        # verify EVERY reviewed file AND every pre-turn PR file still matches its pre-rebase bytes on disk so
+        # a rebase that drops or alters ANY PR commit cannot escape via an empty `onto_sha..cur_head` diff.
+        if pass_head and diff_base != pass_head:
+            for rel, expected_hash in sorted(reviewed_rel_hashes.items()):
+                if is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root) or is_doc_file(rel, settings):
+                    continue
+                cur_hash = file_sha256(root_path / rel)
+                if cur_hash != expected_hash:
+                    post_code[_fmt_key(rel)] = cur_hash
+            for rel in sorted(pre_turn_pr_files):
+                if rel in reviewed_rel_hashes:
+                    continue
+                if is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root) or is_doc_file(rel, settings):
+                    continue
+                cur_hash = file_sha256(root_path / rel)
+                if not _blob_matches_reviewed(repo_root, pass_head, rel, {rel: cur_hash}, timeout=git_timeout):
+                    post_code[_fmt_key(rel)] = cur_hash
+
+    # 3. Reflog-delta & prefix-digest audit (R6 HIGH-3 / R7 HIGH-2): catch hidden post-PASS commits/merges
+    # even if HEAD was reset back to pass_head OR reflog was replaced/padded to match pass_reflog_count.
+    if pass_head and pass_reflog_count >= 0:
+        audit_code, audit_ok = _audit_post_pass_reflog_delta(
+            repo_root,
+            "HEAD",
+            pass_head,
+            cur_head,
+            pass_reflog_count,
+            reviewed_rel_hashes,
+            settings,
+            artifact_dir,
+            _fmt_key,
+            expected_prefix_sha=pass_prefix_sha,
+            timeout=git_timeout,
+        )
+        if not audit_ok:
+            return post_code, post_docs, False
+        for k, v in audit_code.items():
+            if k not in post_code:
+                post_code[k] = v
+
+    return post_code, post_docs, True
+
+
+def _get_valid_pass_seal(
+    state: dict[str, Any],
+    scan: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Validate state['pass_seal'] against live transcript verdicts (anti-tampering, crash-safe)."""
+    seal = state.get("pass_seal")
+    if not isinstance(seal, dict):
+        return None
+    seal_reply = _strict_nonneg_int(seal.get("reply_step"))
+    seal_spawn = _strict_nonneg_int(seal.get("spawn_step"))
+    seal_sender = seal.get("sender")
+    if seal_reply is None or seal_spawn is None or not isinstance(seal_sender, str) or not seal_sender:
+        return None
+    turn_start = int(state.get("turn_start_step", 0))
+    for v in scan.get("verdicts") or []:
+        if (
+            int(v.get("reply_step", -1)) == seal_reply
+            and int(v.get("spawn_step", -1)) == seal_spawn
+            and str(v.get("sender") or "") == seal_sender
+            and int(v.get("spawn_step", -1)) >= turn_start
+            and bool(v.get("passed"))
+        ):
+            return seal
+    return None
+
+
+def _reviewed_rel_for_repo(seal: dict[str, Any], repo_seal: dict[str, Any]) -> dict[str, str]:
+    by_repo = seal.get("reviewed_rel_hashes_by_repo")
+    if isinstance(by_repo, dict):
+        common = str(repo_seal.get("common_dir") or "")
+        if common and isinstance(by_repo.get(common), dict):
+            return by_repo[common]
+        root_k = _norm_compare(str(repo_seal.get("repo_root") or ""))
+        if root_k and isinstance(by_repo.get(root_k), dict):
+            return by_repo[root_k]
+    legacy = seal.get("reviewed_rel_hashes")
+    return legacy if isinstance(legacy, dict) else {}
+
+
+def _fallback_disk_check_failed_repo(
+    repo_seal: dict[str, Any],
+    reviewed_rel: dict[str, str],
+    key_prefix: str,
+) -> dict[str, str]:
+    """Fail-safe disk check when git status/diff fails on a sealed repo."""
+    repo_root = str(repo_seal.get("repo_root") or "")
+    if not repo_root or not os.path.isdir(repo_root):
+        return {}
+    root_path = Path(repo_root)
+    flagged: dict[str, str] = {}
+    def _fmt(rel: str) -> str:
+        return _norm_posix(f"{key_prefix}/{rel}") if key_prefix else rel
+
+    for rel, expected in (repo_seal.get("dirty_hashes") or {}).items():
+        cur_h = file_sha256(root_path / rel)
+        if cur_h != expected:
+            flagged[_fmt(rel)] = cur_h
+    for rel, expected in reviewed_rel.items():
+        cur_h = file_sha256(root_path / rel)
+        if cur_h != expected:
+            flagged[_fmt(rel)] = cur_h
+    if not flagged:
+        # Git failed and could not verify whether new untracked/committed files exist -> fail closed.
+        flagged[_fmt("__git_verification_failed__")] = "__UNVERIFIED__"
+    return flagged
+
+
+_READONLY_CMDS = {
+    "rg", "grep", "select-string", "get-content", "get-childitem", "get-item",
+    "get-location", "test-path", "measure-object", "select-object", "where-object",
+    "sort-object", "format-table", "format-list", "out-string", "cat", "ls", "dir",
+    "head", "tail", "wc", "which", "where", "where.exe", "echo",
+    "write-host", "write-output", "pwd", "type", "stat", "file", "diff", "fc",
+    "cd", "set-location", "push-location", "pop-location",
+}
+_READONLY_GIT_SUBCMDS = {
+    "status", "diff", "log", "show", "rev-parse", "rev-list", "merge-base",
+    "ls-files", "ls-tree", "cat-file", "grep", "blame", "describe", "shortlog",
+    "name-rev", "for-each-ref", "show-ref", "diff-tree", "diff-index", "diff-files",
+}
+_READONLY_GH_PAIRS = {
+    ("pr", "view"), ("pr", "diff"), ("pr", "list"), ("pr", "checks"), ("pr", "status"),
+    ("issue", "view"), ("issue", "list"), ("issue", "status"),
+    ("repo", "view"), ("auth", "status"), ("run", "view"), ("run", "list"),
+}
+_NON_HEAD_TEST_PREFIXES = (
+    ("dotnet", "test"), ("dotnet", "build"), ("pytest",), ("cargo", "test"),
+    ("cargo", "check"), ("go", "test"), ("npm", "test"), ("tsc",),
+)
+_SHELL_MUTATION_TOKENS_RE = re.compile(
+    r"(?:>>?|[{}()]|(?<!&)&(?!&)|`|\$\(|\b(?:set-content|out-file|add-content|tee-object|move-item|remove-item|copy-item|new-item|clear-content|rename-item|invoke-expression|iex|start-process|saps|set-item|remove-itemproperty|set-itemproperty)\b)",
+    re.IGNORECASE,
+)
+
+
+_SAFE_GIT_GLOBAL_VALUE_FLAGS = {"-C", "--git-dir", "--work-tree", "--namespace"}
+_SAFE_GIT_GLOBAL_BOOL_FLAGS = {
+    "--no-pager", "-p", "--paginate", "--bare", "--literal-pathspecs",
+    "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+    "--no-optional-locks", "--no-replace-objects", "--no-lazy-fetch",
+}
+_SAFE_GIT_GLOBAL_EQ_PREFIXES = ("--git-dir=", "--work-tree=", "--namespace=")
+
+
+def _skip_safe_git_global_flags(tokens: list[str]) -> int | None:
+    """Advance past an explicit allowlist of safe global git options; return subcommand index or None."""
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t in _SAFE_GIT_GLOBAL_VALUE_FLAGS:
+            if i + 1 >= len(tokens):
+                return None
+            i += 2
+            continue
+        if t.startswith("-C") and len(t) > 2:
+            i += 1
+            continue
+        if t in _SAFE_GIT_GLOBAL_BOOL_FLAGS or t.startswith(_SAFE_GIT_GLOBAL_EQ_PREFIXES):
+            i += 1
+            continue
+        if t.startswith("-"):
+            # Reject unrecognized/unsafe global options (-c, --config-env, --exec-path, etc.).
+            return None
+        return i
+    return None
+
+
+_UNSAFE_GIT_LONG_PREFIXES: tuple[tuple[str, int], ...] = (
+    ("--upload-pack", 4),
+    ("--open-files-in-pager", 4),
+    ("--exec", 4),
+    ("--output", 5),
+    ("--ext-diff", 5),
+    ("--textconv", 7),
+)
+
+
+def _has_unsafe_git_subcmd_arg(args: list[str]) -> bool:
+    for a in args:
+        low = a.lower()
+        if low.startswith("--"):
+            opt = low.split("=", 1)[0]
+            for full_opt, min_len in _UNSAFE_GIT_LONG_PREFIXES:
+                if len(opt) >= min_len and full_opt.startswith(opt):
+                    return True
+        elif a.startswith("-"):
+            if a.startswith("-o") or "O" in a[1:]:
+                return True
+    return False
+
+
+def _classify_run_command(cmd: str) -> tuple[bool, bool]:
+    """Return (is_strictly_readonly, could_mutate_git_head). Conservative (fail-closed)."""
+    if not cmd or not cmd.strip():
+        return True, False
+    if _SHELL_MUTATION_TOKENS_RE.search(cmd):
+        return False, True
+
+    segments = [s.strip() for s in re.split(r"(?:&&|\|\||[;\r\n|])+", cmd) if s.strip()]
+    if not segments:
+        return True, False
+
+    all_readonly = True
+    any_head_mut = False
+
+    for seg in segments:
+        try:
+            tokens = _split_shell_tokens(seg)
+        except ValueError:
+            return False, True
+        if not tokens:
+            continue
+        head_tok = os.path.basename(tokens[0]).lower()
+        if head_tok.endswith(".exe"):
+            head_tok_noext = head_tok[:-4]
+        else:
+            head_tok_noext = head_tok
+
+        if head_tok in _READONLY_CMDS or head_tok_noext in _READONLY_CMDS:
+            if head_tok_noext == "rg" and any(
+                a == "--pre" or a.startswith("--pre=") for a in tokens[1:]
+            ):
+                return False, True
+            continue
+
+        if head_tok_noext == "git":
+            sub_idx = _skip_safe_git_global_flags(tokens)
+            if sub_idx is None:
+                return False, True
+            sub = tokens[sub_idx].lower()
+            raw_sub_args = tokens[sub_idx + 1 :]
+            if _has_unsafe_git_subcmd_arg(raw_sub_args):
+                return False, True
+            sub_args = [a.lower() for a in raw_sub_args]
+            if sub in _READONLY_GIT_SUBCMDS:
+                continue
+            if sub == "branch" and not any(
+                a in ("-d", "-m", "-f", "-c", "--delete", "--move", "--copy", "--force")
+                for a in sub_args
+            ) and all(a.startswith("-") for a in sub_args):
+                continue
+            if sub == "worktree" and sub_args and sub_args[0] == "list":
+                continue
+            if sub == "stash" and sub_args and sub_args[0] in ("list", "show"):
+                continue
+            if sub == "tag" and (not sub_args or any(a in ("-l", "--list") for a in sub_args)):
+                continue
+            if sub == "reflog" and (not sub_args or sub_args[0] == "show" or sub_args[0].startswith("-")):
+                continue
+            return False, True
+
+        if head_tok_noext == "gh":
+            if len(tokens) >= 3 and (tokens[1].lower(), tokens[2].lower()) in _READONLY_GH_PAIRS:
+                continue
+            return False, True
+
+        # Check known test/build commands that cannot move git HEAD.
+        low_pair = tuple(
+            os.path.basename(t).lower().removesuffix(".exe")
+            for t in tokens[:2]
+        )
+        if any(low_pair[: len(pref)] == pref for pref in _NON_HEAD_TEST_PREFIXES):
+            all_readonly = False
+            continue
+
+        # Unknown command or script interpreter (python, pwsh, node, etc.): fail closed.
+        return False, True
+
+    return all_readonly, any_head_mut
+
+
+def _is_turn_provably_readonly(state: dict[str, Any], scan: dict[str, Any]) -> bool:
+    return (
+        int(scan.get("planner_responses", 0)) > 0
+        and not scan.get("has_code_edit_tool")
+        and not (state.get("tool_edits") or {})
+        and not (state.get("tracked_worktrees") or {})
+        and not (state.get("pending_worktree_code") or {})
+        and not scan.get("has_non_readonly_command")
+    )
+
+
+def _ignore_external_head_move(state: dict[str, Any], scan: dict[str, Any]) -> bool:
+    return (
+        int(scan.get("planner_responses", 0)) > 0
+        and not scan.get("has_code_edit_tool")
+        and not (state.get("tool_edits") or {})
+        and not (state.get("tracked_worktrees") or {})
+        and not (state.get("pending_worktree_code") or {})
+        and not scan.get("has_head_mutating_command")
+    )
+
+
+def _split_shell_tokens(seg: str) -> list[str]:
+    """Quote- and escape-aware tokenizer preserving Windows paths (e.g. -C"C:\\my dir") while
+    handling escaped double quotes (`\\"` and PowerShell `` `" ``) inside double-quoted strings (R14 HIGH-2).
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    in_tok = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            else:
+                buf.append(ch)
+            i += 1
+        elif quote == '"':
+            if ch == "\\":
+                k = i
+                while k < n and seg[k] == "\\":
+                    k += 1
+                count = k - i
+                if k < n and seg[k] == '"':
+                    buf.append("\\" * (count // 2))
+                    if count % 2 == 1:
+                        buf.append('"')
+                        i = k + 1
+                    else:
+                        i = k
+                    continue
+                buf.append(seg[i:k])
+                i = k
+                continue
+            if ch == "`":
+                k = i
+                while k < n and seg[k] == "`":
+                    k += 1
+                count = k - i
+                if k < n and seg[k] == '"':
+                    buf.append("`" * (count // 2))
+                    if count % 2 == 1:
+                        buf.append('"')
+                        i = k + 1
+                    else:
+                        i = k
+                    continue
+                buf.append(seg[i:k])
+                i = k
+                continue
+            if ch == '"':
+                quote = ""
+            else:
+                buf.append(ch)
+            i += 1
+        else:
+            if ch == "\\" and i + 1 < n and seg[i + 1] in ('"', "'"):
+                buf.append(seg[i + 1])
+                in_tok = True
+                i += 2
+            elif ch in ('"', "'"):
+                quote = ch
+                in_tok = True
+                i += 1
+            elif ch.isspace():
+                if in_tok:
+                    tokens.append("".join(buf))
+                    buf = []
+                    in_tok = False
+                i += 1
+            else:
+                buf.append(ch)
+                in_tok = True
+                i += 1
+    if quote:
+        raise ValueError("unclosed quote")
+    if in_tok:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _path_is_inside_dir(abs_p: str, dir_abs: str) -> bool:
+    if not abs_p or not dir_abs:
+        return False
+    p_cmp = _norm_compare(abs_p)
+    d_cmp = _norm_compare(dir_abs).rstrip("/")
+    return p_cmp == d_cmp or p_cmp.startswith(d_cmp + "/")
+
+
+_DIR_CHANGE_CMDS = {"cd", "chdir", "set-location", "sl", "push-location", "pop-location", "pushd", "popd"}
+
+
+def _has_repo_targeting_git_global_flag(global_tokens: list[str]) -> bool:
+    for t in global_tokens:
+        low = t.lower()
+        if t == "-C" or (t.startswith("-C") and len(t) > 2):
+            return True
+        if low in ("--git-dir", "--work-tree") or low.startswith(("--git-dir=", "--work-tree=")):
+            return True
+    return False
+
+
+_SAFE_CLEANUP_SYNC_FLAGS = {
+    "--ff-only", "-q", "--quiet", "-v", "--verbose", "-p", "--prune",
+    "--tags", "--no-tags", "--all", "--no-edit", "--no-stat",
+    "--progress", "--no-progress", "--",
+}
+
+
+def _all_flags_in_allowlist(sub_args: list[str], allowlist: set[str]) -> bool:
+    for a in sub_args:
+        if a == "--":
+            break
+        if a.startswith("-") and a not in allowlist:
+            return False
+    return True
+
+
+def _is_pure_cleanup_worktree_remove_cmd(cmd: str) -> bool:
+    """Return True ONLY when every segment is pure worktree/branch cleanup, main-repo FF sync, or read-only.
+
+    Blocks compound mutating commands (`edit && commit && push && git worktree remove`) and
+    arbitrary-exec / worktree-targeting pulls (`--upload-pack`, `--git-dir`, `cd wt && git pull`)
+    while allowing legitimate post-PASS cleanup chains (`git pull --ff-only && git worktree remove && git branch -d`).
+    """
+    if not cmd or not cmd.strip():
+        return False
+    if _SHELL_MUTATION_TOKENS_RE.search(cmd):
+        return False
+    segments = [s.strip() for s in re.split(r"(?:&&|\|\||[;\r\n|])+", cmd) if s.strip()]
+    if not segments:
+        return False
+    saw_remove = False
+    saw_dir_change = False
+    saw_sync = False
+    for seg in segments:
+        try:
+            tokens = _split_shell_tokens(seg)
+        except ValueError:
+            return False
+        if not tokens:
+            continue
+        head_tok = os.path.basename(tokens[0]).lower()
+        head_noext = head_tok[:-4] if head_tok.endswith(".exe") else head_tok
+        if head_tok in _READONLY_CMDS or head_noext in _READONLY_CMDS:
+            if head_noext == "rg" and any(a == "--pre" or a.startswith("--pre=") for a in tokens[1:]):
+                return False
+            if head_noext in _DIR_CHANGE_CMDS:
+                saw_dir_change = True
+            continue
+        if head_noext != "git":
+            return False
+        sub_idx = _skip_safe_git_global_flags(tokens)
+        if sub_idx is None:
+            return False
+        sub = tokens[sub_idx].lower()
+        raw_sub_args = tokens[sub_idx + 1 :]
+        if _has_unsafe_git_subcmd_arg(raw_sub_args):
+            return False
+        sub_args = [a.lower() for a in raw_sub_args]
+        global_flags = tokens[1:sub_idx]
+        if sub == "worktree" and sub_args and sub_args[0] == "remove":
+            saw_remove = True
+            continue
+        if sub == "worktree" and sub_args and sub_args[0] in ("prune", "list"):
+            continue
+        if sub == "branch" and any(a in ("-d", "--delete") for a in sub_args):
+            continue
+        if sub == "fetch" and not _has_repo_targeting_git_global_flag(global_flags) and _all_flags_in_allowlist(sub_args, _SAFE_CLEANUP_SYNC_FLAGS):
+            saw_sync = True
+            continue
+        if sub in ("pull", "merge") and "--ff-only" in sub_args and not _has_repo_targeting_git_global_flag(global_flags) and _all_flags_in_allowlist(sub_args, _SAFE_CLEANUP_SYNC_FLAGS):
+            saw_sync = True
+            continue
+        if sub in _READONLY_GIT_SUBCMDS:
+            continue
+        return False
+    if saw_sync and saw_dir_change:
+        return False
+    return saw_remove
+
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_WORKTREE_REMOVAL_KW_RE = re.compile(
+    r"\b(?:remove|rm|rmdir|remove-item|rmtree|unlink|prune|rd|ri|del|erase|mv|move|move-item|rename|rename-item)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_dynamic_token(tok: str) -> bool:
+    return bool(tok) and ("__DYNAMIC__" in tok or "$" in tok or (os.name == "nt" and "%" in tok))
+
+
+def _find_matching_dollar_paren(cmd: str, start: int) -> int:
+    """Given cmd[start:start+2] == '$(', return index of its matching ')' or -1 (quote- & nesting-aware)."""
+    n = len(cmd)
+    k = start + 2
+    depth = 1
+    quote = ""
+    while k < n:
+        c = cmd[k]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            k += 1
+            continue
+        if quote == '"':
+            if c == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if c == "$" and k + 1 < n and cmd[k + 1] == "(":
+                nested_end = _find_matching_dollar_paren(cmd, k)
+                if nested_end >= 0:
+                    k = nested_end + 1
+                    continue
+            if c == '"':
+                quote = ""
+            k += 1
+            continue
+        if c == "\\" and k + 1 < n and cmd[k + 1] in ("'", '"', "`", "(", ")"):
+            k += 2
+            continue
+        if c == "'" and cmd.find("'", k + 1) != -1:
+            quote = "'"
+            k += 1
+            continue
+        if c == '"':
+            quote = '"'
+            k += 1
+            continue
+        if c == "$" and k + 1 < n and cmd[k + 1] == "(":
+            depth += 1
+            k += 2
+            continue
+        if c == "(":
+            depth += 1
+            k += 1
+            continue
+        if c == ")":
+            depth -= 1
+            if depth == 0:
+                return k
+            k += 1
+            continue
+        k += 1
+    return -1
+
+
+def _scan_closing_backtick(cmd: str, start: int) -> int:
+    """Find closing backtick after `start`, quote-aware with apostrophe-safe fallback (R13 MEDIUM-2)."""
+    n = len(cmd)
+    q = ""
+    k = start
+    while k < n:
+        c = cmd[k]
+        if q == "'":
+            if c == "'":
+                q = ""
+        elif q == '"':
+            if c == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if c == '"':
+                q = ""
+        else:
+            if c == "\\" and k + 1 < n and cmd[k + 1] in ("'", '"', "`"):
+                k += 2
+                continue
+            if c == "'" and cmd.find("'", k + 1) != -1:
+                q = "'"
+            elif c == '"':
+                q = '"'
+            elif c == "`":
+                return k
+        k += 1
+    # Fallback when an unmatched quote (e.g. apostrophe `it's`) prevented finding the closing backtick.
+    k = start
+    while k < n:
+        c = cmd[k]
+        if c == "\\" and k + 1 < n:
+            k += 2
+            continue
+        if c == "`":
+            return k
+        k += 1
+    return -1
+
+
+def _find_matching_backtick(cmd: str, start: int, in_dquote: bool) -> int:
+    """Return index of matching POSIX closing backtick, or -1 if cmd[start] is a PowerShell escape (R13/R14)."""
+    n = len(cmd)
+    if start + 1 >= n:
+        return -1
+    nxt = cmd[start + 1]
+    if nxt in ("\r", "\n", "`"):
+        return -1
+    if in_dquote:
+        if nxt == '"':
+            return -1
+        if nxt.lower() in ("0", "a", "b", "e", "f", "n", "r", "t", "v"):
+            if start + 2 >= n or cmd[start + 2] in " \t\r\n;|&)}\"'`":
+                return -1
+        end_idx = _scan_closing_backtick(cmd, start + 1)
+        if end_idx < 0:
+            return -1
+        if nxt in ("'", "$") or nxt.lower() in ("0", "a", "b", "e", "f", "n", "r", "t", "v"):
+            span = cmd[start + 1 : end_idx]
+            if not any(ch in span for ch in " \t;|&"):
+                return -1
+        return end_idx
+    if nxt.lower() in ("0", "a", "b", "e", "f", "n", "r", "t", "v"):
+        if start + 2 >= n or cmd[start + 2] in " \t\r\n;|&)}\"'`":
+            return -1
+    return _scan_closing_backtick(cmd, start + 1)
+
+
+def _split_shell_segments_with_groups(cmd: str) -> list[str]:
+    """Quote-aware shell segment splitter supporting pipes (`|`), grouping (`(...)`, `{...}`),
+    inline/double-quoted command substitutions (`$(...)`, backticks), and PowerShell escapes (R10/R11/R12/R13).
+
+    Keeps enclosing outer command tokens and double-quoted wrapper scripts intact by substituting
+    inline `$(...)`/backtick spans with `__DYNAMIC__` while emitting the inner subshell commands
+    inside balanced `"$(" ... ")"` / `` "`(" ... "`)" `` markers for subshell cwd isolation.
+    """
+    items: list[str] = []
+    buf: list[str] = []
+    pending_subs: list[tuple[str, str, str]] = []
+    quote = ""
+    i = 0
+    n = len(cmd)
+
+    def _flush() -> None:
+        seg = "".join(buf).strip()
+        buf.clear()
+        if seg:
+            items.append(seg)
+        if pending_subs:
+            subs = list(pending_subs)
+            pending_subs.clear()
+            for open_m, inner_c, close_m in subs:
+                items.append(open_m)
+                items.extend(_split_shell_segments_with_groups(inner_c))
+                items.append(close_m)
+
+    while i < n:
+        ch = cmd[i]
+
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = ""
+            i += 1
+            continue
+
+        if quote == '"':
+            if ch == "\\":
+                k = i
+                while k < n and cmd[k] == "\\":
+                    k += 1
+                count = k - i
+                if k < n and cmd[k] == '"':
+                    buf.append(cmd[i:k])
+                    if count % 2 == 1:
+                        buf.append('"')
+                        i = k + 1
+                    else:
+                        i = k
+                    continue
+                if count == 1 and k < n and cmd[k] in ("$", "`"):
+                    buf.append(cmd[i : k + 1])
+                    i = k + 1
+                    continue
+                buf.append(cmd[i:k])
+                i = k
+                continue
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+                end_idx = _find_matching_dollar_paren(cmd, i)
+                if end_idx >= 0:
+                    buf.append("__DYNAMIC__")
+                    pending_subs.append(("$(", cmd[i + 2 : end_idx], ")"))
+                    i = end_idx + 1
+                    continue
+            if ch == "`":
+                k = i
+                while k < n and cmd[k] == "`":
+                    k += 1
+                count = k - i
+                if k < n and cmd[k] == '"':
+                    buf.append(cmd[i:k])
+                    if count % 2 == 1:
+                        buf.append('"')
+                        i = k + 1
+                    else:
+                        i = k
+                    continue
+                if count == 1:
+                    end_idx = _find_matching_backtick(cmd, i, in_dquote=True)
+                    if end_idx >= 0:
+                        buf.append("__DYNAMIC__")
+                        pending_subs.append(("`(", cmd[i + 1 : end_idx], "`)"))
+                        i = end_idx + 1
+                        continue
+                    if i + 1 < n and cmd[i + 1] in ("'", "$"):
+                        buf.append(ch)
+                        buf.append(cmd[i + 1])
+                        i += 2
+                        continue
+                buf.append(cmd[i:k])
+                i = k
+                continue
+            buf.append(ch)
+            if ch == '"':
+                quote = ""
+            i += 1
+            continue
+
+        if ch == "\\" and i + 1 < n and cmd[i + 1] in ("'", '"', "`"):
+            buf.append(ch)
+            buf.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            if cmd.find("'", i + 1) != -1:
+                quote = "'"
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            quote = '"'
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+            _flush()
+            i += 2
+            continue
+        if ch == "|" and i + 1 < n and cmd[i + 1] == "|":
+            _flush()
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            end_idx = _find_matching_dollar_paren(cmd, i)
+            if end_idx >= 0:
+                buf.append("__DYNAMIC__")
+                pending_subs.append(("$(", cmd[i + 2 : end_idx], ")"))
+                i = end_idx + 1
+                continue
+        if ch == "`":
+            end_idx = _find_matching_backtick(cmd, i, in_dquote=False)
+            if end_idx >= 0:
+                buf.append("__DYNAMIC__")
+                pending_subs.append(("`(", cmd[i + 1 : end_idx], "`)"))
+                i = end_idx + 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (";", "&", "|", "\r", "\n", "{", "}"):
+            _flush()
+            i += 1
+            continue
+        if ch == "(":
+            _flush()
+            items.append("(")
+            i += 1
+            continue
+        if ch == ")":
+            _flush()
+            items.append(")")
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    _flush()
+    return items
+
+
+def _strip_command_prefixes(tokens: list[str], cur_cwd: str) -> tuple[list[str], str]:
+    """Strip leading POSIX env assignments (`FOO=1`), PowerShell `&`, and `env`/`command`/`exec`/`nohup`/`time` wrappers (R13 HIGH-1)."""
+    while tokens:
+        t0 = tokens[0]
+        if t0 == "&" and len(tokens) > 1:
+            tokens = tokens[1:]
+            continue
+        if _ENV_ASSIGN_RE.match(t0):
+            tokens = tokens[1:]
+            continue
+        h = os.path.basename(t0).lower()
+        if h.endswith(".exe"):
+            h = h[:-4]
+        if h == "env":
+            j = 1
+            split_prefix: list[str] = []
+            while j < len(tokens):
+                a = tokens[j]
+                if a == "--":
+                    j += 1
+                    break
+                if a in ("-u", "--unset") and j + 1 < len(tokens):
+                    j += 2
+                    continue
+                if a in ("-S", "--split-string") and j + 1 < len(tokens):
+                    raw_s = tokens[j + 1]
+                    try:
+                        split_prefix = _split_shell_tokens(raw_s)
+                    except ValueError:
+                        split_prefix = raw_s.split()
+                    j += 2
+                    break
+                if a.startswith("--split-string="):
+                    raw_s = a.split("=", 1)[1]
+                    try:
+                        split_prefix = _split_shell_tokens(raw_s)
+                    except ValueError:
+                        split_prefix = raw_s.split()
+                    j += 1
+                    break
+                if a in ("-C", "--chdir") and j + 1 < len(tokens):
+                    cur_cwd = _resolve_abs(tokens[j + 1], cur_cwd)
+                    j += 2
+                    continue
+                if a.startswith("-C") and len(a) > 2:
+                    cur_cwd = _resolve_abs(a[2:], cur_cwd)
+                    j += 1
+                    continue
+                if a.startswith("--chdir="):
+                    cur_cwd = _resolve_abs(a.split("=", 1)[1], cur_cwd)
+                    j += 1
+                    continue
+                if a.startswith("-") or _ENV_ASSIGN_RE.match(a):
+                    j += 1
+                    continue
+                break
+            tokens = split_prefix + tokens[j:]
+            continue
+        if h == "command":
+            j = 1
+            while j < len(tokens) and tokens[j].startswith("-"):
+                if tokens[j] == "--":
+                    j += 1
+                    break
+                j += 1
+            tokens = tokens[j:]
+            continue
+        if h == "exec":
+            j = 1
+            while j < len(tokens) and tokens[j].startswith("-"):
+                if tokens[j] == "--":
+                    j += 1
+                    break
+                if tokens[j] == "-a" and j + 1 < len(tokens):
+                    j += 2
+                    continue
+                j += 1
+            tokens = tokens[j:]
+            continue
+        if h in ("nohup", "time"):
+            j = 1
+            while j < len(tokens) and tokens[j].startswith("-"):
+                if tokens[j] == "--":
+                    j += 1
+                    break
+                j += 1
+            tokens = tokens[j:]
+            continue
+        break
+    return tokens, cur_cwd
+
+
+def _unwrap_shell_wrapper_script(head_noext: str, tokens: list[str]) -> str:
+    """If `tokens` invokes a shell wrapper (`pwsh -Command`, `bash -o ... -c`, `cmd /c"..."`), return its inner script string (R13 MEDIUM-1)."""
+    if head_noext in ("pwsh", "powershell"):
+        j = 1
+        while j < len(tokens):
+            low = tokens[j].lower()
+            if low in ("-c", "-cmd") or (len(low) >= 4 and "-command".startswith(low)):
+                if j + 1 < len(tokens):
+                    return tokens[j + 1] if len(tokens) == j + 2 else " ".join(tokens[j + 1 :])
+                return ""
+            if low.startswith(("-c:", "-cmd:", "-command:")):
+                return tokens[j].split(":", 1)[1]
+            j += 1
+        return ""
+    if head_noext in ("bash", "sh", "zsh", "dash", "ksh"):
+        j = 1
+        while j < len(tokens):
+            tok = tokens[j]
+            if tok == "--":
+                return ""
+            if tok in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file") and j + 1 < len(tokens):
+                j += 2
+                continue
+            if tok == "-c" and j + 1 < len(tokens):
+                return tokens[j + 1]
+            if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and j + 1 < len(tokens):
+                return tokens[j + 1]
+            if tok.startswith(("-", "+")):
+                j += 1
+                continue
+            return ""
+        return ""
+    if head_noext == "cmd":
+        j = 1
+        while j < len(tokens):
+            tok = tokens[j]
+            low = tok.lower()
+            if low in ("/c", "/k"):
+                if j + 1 < len(tokens):
+                    return tokens[j + 1] if len(tokens) == j + 2 else " ".join(tokens[j + 1 :])
+                return ""
+            if low.startswith(("/c", "/k")) and len(tok) > 2:
+                tail = tok[2:]
+                return tail if len(tokens) == j + 1 else tail + " " + " ".join(tokens[j + 1 :])
+            j += 1
+        return ""
+    return ""
+
+
+def _fallback_matches_worktree_spec(
+    specs: list[dict[str, Any]],
+    wt_path: str,
+    wt_branch: str,
+) -> bool:
+    """Strict per-invocation matching of a brand-new worktree against parsed `worktree add` specs (R12/R13).
+
+    Matches ONLY against structured `git worktree add` specs (never `<commit-ish>` base refs or
+    flags from unrelated commands like `Write-Host -Verbose` or `echo -b`), supports dynamic paths
+    without a static parent dir (`"$(echo ../wt)"`, `"$WT"`) and dynamic branches (`-b "fix/$BR"`),
+    and rejects branch-checked-out peer worktrees when the spec used `--detach`.
+    """
+    bname = os.path.basename(wt_path).lower()
+    br_low = (wt_branch or "").lower()
+    wt_parent_cmp = _norm_compare(os.path.dirname(wt_path))
+    for spec in specs:
+        if spec.get("detached") and br_low:
+            continue
+        spec_br = str(spec.get("branch") or "")
+        if spec_br:
+            if not _is_dynamic_token(spec_br):
+                if br_low and br_low == spec_br.lower():
+                    return True
+                continue
+            # Dynamic branch (e.g. `fix/$BR`): check any static prefix before the dynamic marker,
+            # then fall through to path matching rather than short-circuit rejecting (R13 HIGH-3).
+            dyn_idx = len(spec_br)
+            for marker in ("__DYNAMIC__", "$", "%" if os.name == "nt" else ""):
+                if marker:
+                    pos = spec_br.find(marker)
+                    if pos >= 0 and pos < dyn_idx:
+                        dyn_idx = pos
+            static_br_prefix = spec_br[:dyn_idx].lower()
+            if static_br_prefix and not br_low.startswith(static_br_prefix):
+                continue
+        spec_path = str(spec.get("path") or "")
+        raw_t = str(spec.get("raw_target") or "").replace("\\", "/").rstrip("/")
+        if spec.get("is_dynamic"):
+            raw_dir = raw_t.rsplit("/", 1)[0] if "/" in raw_t else ""
+            if raw_dir and not _is_dynamic_token(raw_dir) and not spec.get("dyn_has_dotdot"):
+                # Explicit static parent dir (e.g. `../$(echo sub/wt)` -> `..`): allow direct children
+                # and nested descendants under that static dir (R14 HIGH-3).
+                spec_parent = os.path.dirname(spec_path) if spec_path else ""
+                if spec_parent and _path_is_inside_dir(wt_path, spec_parent):
+                    return True
+                continue
+            # Dynamic target without a static parent dir (`"$(echo ../wt)"`, `"$WT"`, `"$DIR/$WT"`,
+            # or dynamic subshell containing `..` traversal).
+            if bname:
+                return True
+            continue
+        tail = raw_t.rsplit("/", 1)[-1].lower() if raw_t else ""
+        if bname and tail and bname == tail:
+            return True
+    return False
+
+
+def _list_git_worktree_entries(main_root: str, timeout: float = 4.0) -> list[tuple[str, str]]:
+    """Return [(resolved_abs_path, short_branch)] from `git worktree list --porcelain`."""
+    if not main_root or not os.path.isdir(main_root):
+        return []
+    rc, out = _run_git(main_root, ["worktree", "list", "--porcelain"], timeout=timeout)
+    if rc != 0:
+        return []
+    entries: list[tuple[str, str]] = []
+    cur_wt = ""
+    cur_br = ""
+    for raw_ln in out.decode("utf-8", "replace").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            if cur_wt:
+                entries.append((_resolve_abs(cur_wt), cur_br))
+            cur_wt = ""
+            cur_br = ""
+        elif ln.startswith("worktree "):
+            cur_wt = ln[len("worktree ") :].strip()
+        elif ln.startswith("branch "):
+            br = ln[len("branch ") :].strip()
+            if br.startswith("refs/heads/"):
+                br = br[len("refs/heads/") :]
+            cur_br = br
+    if cur_wt:
+        entries.append((_resolve_abs(cur_wt), cur_br))
+    return entries
+
+
+def _parse_worktree_add_specs(cmd: str, cwd: str, _depth: int = 0) -> list[dict[str, Any]]:
+    """Extract [{path, raw_target, branch, detached, has_trailing_cmd, has_trailing_seg, is_dynamic}] from `git worktree add` commands (R12/R13)."""
+    if not cmd or "worktree" not in cmd.lower() or _depth > 3:
+        return []
+    found: list[dict[str, Any]] = []
+    cur_cwd = cwd or ""
+    prev_cwd = ""
+    active_stack = ""
+    cwd_stacks: dict[str, list[str]] = {}
+    subshell_frames: list[tuple[str, str, str, dict[str, list[str]]]] = []
+    segments = _split_shell_segments_with_groups(cmd)
+    _GROUP_MARKERS = ("(", ")", "$(", "`(", "`)")
+    has_cmd_sub = any(s in ("$(", "`(") for s in segments)
+    for seg_idx, seg in enumerate(segments):
+        if seg in ("(", "$(", "`("):
+            subshell_frames.append((cur_cwd, prev_cwd, active_stack, {k: list(v) for k, v in cwd_stacks.items()}))
+            continue
+        if seg in (")", "`)"):
+            if subshell_frames:
+                cur_cwd, prev_cwd, active_stack, cwd_stacks = subshell_frames.pop()
+            continue
+        try:
+            tokens = _split_shell_tokens(seg)
+        except ValueError:
+            tokens = seg.split()
+        if not tokens:
+            continue
+        tokens, seg_cwd = _strip_command_prefixes(tokens, cur_cwd)
+        if not tokens:
+            continue
+        head_tok = os.path.basename(tokens[0]).lower()
+        head_noext = head_tok[:-4] if head_tok.endswith(".exe") else head_tok
+
+        # Unwrap nested shell wrappers (`pwsh -Command`, `bash -o ... -c`, `cmd /c`) cleanly with `seg_cwd` (R12/R13).
+        inner_script = _unwrap_shell_wrapper_script(head_noext, tokens)
+        if inner_script:
+            outer_trailing_seg = any(s not in _GROUP_MARKERS for s in segments[seg_idx + 1 :])
+            for inner_spec in _parse_worktree_add_specs(inner_script, seg_cwd, _depth=_depth + 1):
+                if outer_trailing_seg or has_cmd_sub:
+                    inner_spec["has_trailing_cmd"] = True
+                if outer_trailing_seg:
+                    inner_spec["has_trailing_seg"] = True
+                found.append(inner_spec)
+            continue
+
+        # Track working directory shifts within compound commands (cd / Set-Location / Push-Location / Pop-Location; R9/R10/R11).
+        if head_noext in ("pop-location", "popd"):
+            stack_name = active_stack
+            j = 1
+            while j < len(tokens):
+                arg = tokens[j]
+                low_a = arg.lower()
+                if low_a == "-stackname" and j + 1 < len(tokens):
+                    stack_name = tokens[j + 1].lower()
+                    j += 2
+                    continue
+                if low_a.startswith("-stackname:"):
+                    stack_name = arg.split(":", 1)[1].lower()
+                    j += 1
+                    continue
+                j += 1
+            st = cwd_stacks.get(stack_name)
+            if st:
+                prev_cwd = cur_cwd
+                cur_cwd = st.pop()
+            continue
+        if head_noext in ("cd", "chdir", "set-location", "sl", "push-location", "pushd"):
+            is_push = head_noext in ("push-location", "pushd")
+            explicit_stack: str | None = None
+            target_dir = ""
+            j = 1
+            while j < len(tokens):
+                arg = tokens[j]
+                low_a = arg.lower()
+                if low_a == "-stackname" and j + 1 < len(tokens):
+                    explicit_stack = tokens[j + 1].lower()
+                    j += 2
+                    continue
+                if low_a.startswith("-stackname:"):
+                    explicit_stack = arg.split(":", 1)[1].lower()
+                    j += 1
+                    continue
+                if low_a in ("-path", "-literalpath") and j + 1 < len(tokens):
+                    target_dir = tokens[j + 1]
+                    j += 2
+                    continue
+                if low_a.startswith(("-path:", "-literalpath:")):
+                    target_dir = arg.split(":", 1)[1]
+                    j += 1
+                    continue
+                if arg == "--" and j + 1 < len(tokens):
+                    if not target_dir:
+                        target_dir = tokens[j + 1]
+                    break
+                if arg == "-":
+                    if not target_dir:
+                        target_dir = "-"
+                    j += 1
+                    continue
+                if arg.startswith("-") or low_a == "/d":
+                    j += 1
+                    continue
+                if not target_dir:
+                    target_dir = arg
+                j += 1
+            if not is_push and explicit_stack is not None:
+                # PowerShell `Set-Location -StackName <name>` switches the active default stack (R11 MEDIUM-1).
+                active_stack = explicit_stack
+            stack_name = explicit_stack if explicit_stack is not None else active_stack
+            if target_dir == "-":
+                if is_push:
+                    cwd_stacks.setdefault(stack_name, []).append(cur_cwd)
+                if prev_cwd:
+                    cur_cwd, prev_cwd = prev_cwd, cur_cwd
+            elif target_dir:
+                if is_push:
+                    cwd_stacks.setdefault(stack_name, []).append(cur_cwd)
+                prev_cwd = cur_cwd
+                cur_cwd = _resolve_abs(target_dir, cur_cwd)
+            elif is_push:
+                # No-arg Push-Location / pushd pushes current directory onto stack without changing cur_cwd (R10 HIGH-1).
+                cwd_stacks.setdefault(stack_name, []).append(cur_cwd)
+            continue
+
+        if head_noext != "git":
+            continue
+
+        git_cwd = seg_cwd
+        i = 1
+        sub = ""
+        while i < len(tokens):
+            t = tokens[i]
+            if t == "-C" and i + 1 < len(tokens):
+                git_cwd = _resolve_abs(tokens[i + 1], git_cwd)
+                i += 2
+                continue
+            if t.startswith("-C") and len(t) > 2:
+                git_cwd = _resolve_abs(t[2:], git_cwd)
+                i += 1
+                continue
+            if t in ("-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source", "--super-prefix") and i + 1 < len(tokens):
+                i += 2
+                continue
+            if t.startswith("-"):
+                i += 1
+                continue
+            sub = t.lower()
+            i += 1
+            break
+
+        if sub != "worktree" or i >= len(tokens) or tokens[i].lower() != "add":
+            continue
+        i += 1
+
+        # Parse `git worktree add [options] <path> [<commit-ish>]`.
+        target_raw = ""
+        branch_name = ""
+        is_detached = False
+        while i < len(tokens):
+            t = tokens[i]
+            if t == "--":
+                if i + 1 < len(tokens):
+                    target_raw = tokens[i + 1]
+                break
+            if t.startswith("-") and not t.startswith("--") and len(t) >= 2:
+                # Parse short option clusters (e.g. `-b fix/x`, `-fb fix/x`, `-qb fix/x`, `-qfBfix/x`, `-d`; R8/R13).
+                consumed_next = False
+                for c_idx, ch in enumerate(t[1:]):
+                    if ch == "d":
+                        is_detached = True
+                    elif ch in ("b", "B"):
+                        rest = t[1 + c_idx + 1 :]
+                        if rest:
+                            branch_name = rest
+                        elif i + 1 < len(tokens):
+                            branch_name = tokens[i + 1]
+                            consumed_next = True
+                        break
+                i += 2 if consumed_next else 1
+                continue
+            low_t = t.lower()
+            if low_t == "--detach":
+                is_detached = True
+                i += 1
+                continue
+            if len(low_t) >= 5 and "--reason".startswith(low_t) and i + 1 < len(tokens):
+                i += 2
+                continue
+            if t.startswith("-"):
+                i += 1
+                continue
+            target_raw = t
+            break
+
+        if target_raw:
+            is_dyn = _is_dynamic_token(target_raw)
+            resolved = _resolve_abs(target_raw, git_cwd)
+            if resolved:
+                # Phase 1: skip ONLY the synthetic `$(...)` / `` `(...) `` subshells attached directly
+                # to THIS segment (stop before any closing `)` / `` `) `` of an enclosing group; R14 MEDIUM-1).
+                dyn_has_dotdot = False
+                k_scan = seg_idx + 1
+                while k_scan < len(segments) and segments[k_scan] in ("$(", "`("):
+                    depth_g = 1
+                    k_scan += 1
+                    while k_scan < len(segments) and depth_g > 0:
+                        if ".." in segments[k_scan]:
+                            dyn_has_dotdot = True
+                        if segments[k_scan] in ("(", "$(", "`("):
+                            depth_g += 1
+                        elif segments[k_scan] in (")", "`)"):
+                            depth_g -= 1
+                        k_scan += 1
+                # Phase 2: any non-marker segment after Phase 1 (including sibling `$(...)` groups) is trailing!
+                has_trailing_seg = any(s not in _GROUP_MARKERS for s in segments[k_scan:])
+                has_trailing = has_trailing_seg or has_cmd_sub or is_dyn
+                found.append(
+                    {
+                        "path": resolved,
+                        "raw_target": target_raw,
+                        "branch": branch_name,
+                        "detached": is_detached,
+                        "has_trailing_cmd": has_trailing,
+                        "has_trailing_seg": has_trailing_seg,
+                        "is_dynamic": is_dyn,
+                        "dyn_has_dotdot": dyn_has_dotdot,
+                    }
+                )
+    return found
+
+
+def _get_pending_wt(pending_map: dict[str, dict[str, str]], wt_root: str) -> dict[str, str]:
+    """Case-insensitive / Windows-safe lookup for pending worktree code dictionaries."""
+    if not isinstance(pending_map, dict) or not wt_root:
+        return {}
+    wt_cmp = _norm_compare(wt_root)
+    res = pending_map.get(wt_cmp)
+    if isinstance(res, dict) and res:
+        return res
+    raw = pending_map.get(wt_root)
+    if isinstance(raw, dict) and raw:
+        return raw
+    return {}
+
+
+def _pop_pending_wt(pending_map: dict[str, dict[str, str]], wt_root: str) -> None:
+    if not isinstance(pending_map, dict) or not wt_root:
+        return
+    pending_map.pop(_norm_compare(wt_root), None)
+    pending_map.pop(wt_root, None)
+
+
+def _parse_worktree_add_paths(cmd: str, cwd: str) -> list[str]:
+    """Extract resolved unique worktree target path(s) from `git worktree add` commands."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for spec in _parse_worktree_add_specs(cmd, cwd):
+        p = spec["path"]
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _git_current_branch(repo_root: str, timeout: float = 4.0) -> str:
+    if not repo_root or not os.path.isdir(repo_root):
+        return ""
+    rc, out = _run_git(repo_root, ["symbolic-ref", "--short", "HEAD"], timeout=timeout)
+    if rc != 0:
+        return ""
+    return out.decode("utf-8", "replace").strip()
+
+
+def _diff_branch_in_main_repo(
+    main_root: str,
+    base_head: str,
+    branch_name: str,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    key_prefix: str,
+    branch_reflog_count: int = -1,
+    branch_reflog_prefix_sha: str = "",
+    timeout: float = 4.0,
+) -> dict[str, str]:
+    """If a deleted worktree's branch still exists in main_repo, return its changed non-doc code files."""
+    if not main_root or not os.path.isdir(main_root) or not base_head or not branch_name:
+        return {}
+    ref = f"refs/heads/{branch_name}"
+    rc_v, out_v = _run_git(main_root, ["rev-parse", "--verify", ref], timeout=timeout)
+    if rc_v == -1:
+        # Fail closed on transient git timeout/error (R10 MEDIUM-1).
+        return {_norm_posix(f"{key_prefix}/__git_verification_failed__"): "__UNVERIFIED__"}
+    if rc_v != 0:
+        return {}
+    tip = out_v.decode("utf-8", "replace").strip()
+    if not tip:
+        return {}
+    flagged: dict[str, str] = {}
+    if tip != base_head:
+        rc_d, out_d = _run_git(main_root, ["diff", "--name-only", "-z", base_head, tip], timeout=timeout)
+        if rc_d != 0:
+            # Fail closed on transient git diff failure (R7 MEDIUM-2).
+            return {_norm_posix(f"{key_prefix}/__git_verification_failed__"): "__UNVERIFIED__"}
+        for rel in sorted(set(_parse_nul_paths(out_d))):
+            if is_ignored_path(rel, settings, artifact_dir, base_dir=main_root) or is_doc_file(rel, settings):
+                continue
+            rc_h, out_h = _run_git(main_root, ["rev-parse", f"{tip}:{rel}"], timeout=timeout)
+            blob_id = out_h.decode("utf-8", "replace").strip() if rc_h == 0 else tip
+            flagged[_norm_posix(f"{key_prefix}/{rel}")] = f"gitblob:{blob_id}"
+    if branch_reflog_count >= 0:
+        audit_code, audit_ok = _audit_pre_pass_reflog_delta(
+            main_root,
+            ref,
+            base_head,
+            tip,
+            branch_reflog_count,
+            settings,
+            artifact_dir,
+            lambda rel: _norm_posix(f"{key_prefix}/{rel}"),
+            expected_prefix_sha=branch_reflog_prefix_sha,
+            timeout=timeout,
+        )
+        if not audit_ok:
+            flagged[_norm_posix(f"{key_prefix}/__git_verification_failed__")] = "__UNVERIFIED__"
+        else:
+            for k, v in audit_code.items():
+                if k not in flagged:
+                    flagged[k] = v
+    return flagged
+
+
+def _snapshot_new_worktree_baseline(
+    wt_root: str,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Snapshot a worktree freshly created by `git worktree add`.
+
+    Pins `head` to the oldest per-worktree HEAD reflog entry and sets `dirty_hashes = {}`
+    so even a compound command (`git worktree add ... && edit && git commit`) cannot fold
+    brand-new edits or commits into the worktree baseline.
+    """
+    snap = snapshot_git_baseline(wt_root, settings, artifact_dir, timeout=timeout)
+    if not snap.get("repo_root"):
+        return snap
+    snap["dirty_hashes"] = {}
+    snap["branch"] = _git_current_branch(snap["repo_root"], timeout=timeout)
+    rc, out = _run_git(snap["repo_root"], ["reflog", "--format=%H%x09%gs", "HEAD"], timeout=timeout)
+    if rc == 0:
+        lines = [ln for ln in out.decode("utf-8", "replace").splitlines() if ln.strip()]
+        if lines:
+            oldest_sha = lines[-1].split("\t", 1)[0].strip()
+            if oldest_sha:
+                snap["head"] = oldest_sha
+                init_count = 0
+                for ln in reversed(lines):
+                    parts = ln.split("\t", 1)
+                    sha = parts[0].strip()
+                    subj = parts[1].strip().lower() if len(parts) > 1 else ""
+                    if sha == oldest_sha and (subj == "" or subj == "reset: moving to head"):
+                        init_count += 1
+                    else:
+                        break
+                snap["reflog_count"] = max(1, init_count)
+                pref = _reflog_prefix_digest(snap["repo_root"], "HEAD", snap["reflog_count"], timeout=timeout)
+                snap["reflog_prefix_sha"] = "" if pref == "__ERROR__" else pref
+    brc = -1
+    b_pref = ""
+    if snap.get("branch"):
+        ref = f"refs/heads/{snap['branch']}"
+        rc_b, out_b = _run_git(snap["repo_root"], ["reflog", "--format=%H%x09%gs", ref], timeout=timeout)
+        if rc_b == 0:
+            blines = [ln for ln in out_b.decode("utf-8", "replace").splitlines() if ln.strip()]
+            if blines:
+                if snap.get("head") and blines[-1].split("\t", 1)[0].strip() == snap["head"]:
+                    brc = 1
+                else:
+                    brc = len(blines)
+                bp = _reflog_prefix_digest(snap["repo_root"], ref, brc, timeout=timeout)
+                b_pref = "" if bp == "__ERROR__" else bp
+    snap["branch_reflog_count"] = brc
+    snap["branch_reflog_prefix_sha"] = b_pref
+    return snap
+
+
+def _get_step_map(state: dict[str, Any], key: str) -> dict[str, int]:
+    """Return {wt_cmp: step_int} from state[key] (backwards-compatible with legacy list[str])."""
+    raw = state.get(key)
+    if isinstance(raw, dict):
+        out: dict[str, int] = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and k:
+                out[k] = v if isinstance(v, int) and not isinstance(v, bool) else -1
+        return out
+    if isinstance(raw, list):
+        return {str(k): -1 for k in raw if isinstance(k, str) and k}
+    return {}
+
+
+def _get_clean_removed_map(state: dict[str, Any]) -> dict[str, int]:
+    """Return {wt_cmp: retired_step} (backwards-compatible with legacy list[str])."""
+    return _get_step_map(state, "cleanly_removed_worktrees")
+
+
+def _register_tracked_worktree(
+    state: dict[str, Any],
+    wt_cand: str,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    *,
+    from_add: bool = False,
+    branch_hint: str = "",
+    has_trailing_cmd: bool = False,
+    exclude_abs_file: str = "",
+    main_root: str = "",
+    active_seal: dict[str, Any] | None = None,
+    event_step: int = -1,
+    live_add: bool = False,
+    timeout: float = 4.0,
+) -> bool:
+    """Register a non-main git worktree owned/touched by this agent into state['tracked_worktrees']."""
+    if not wt_cand:
+        return False
+    if not main_root:
+        main_root = str((state.get("baseline") or {}).get("repo_root") or "")
+
+    # Always un-retire wt_cmp whenever a live/new `git worktree add` targets this path (R4/R5 HIGH-1).
+    clean_removed = _get_clean_removed_map(state)
+    wt_cand_cmp = _norm_compare(_resolve_abs(wt_cand))
+    was_cleanly_removed = wt_cand_cmp in clean_removed
+    if from_add and was_cleanly_removed:
+        clean_removed.pop(wt_cand_cmp, None)
+        state["cleanly_removed_worktrees"] = clean_removed
+
+    # Fail-closed guard (HIGH-2 Case A + R4 HIGH-1 reused-path): worktree created AND removed within one command before PASS.
+    if not os.path.isdir(wt_cand):
+        if not from_add:
+            return False
+        wt_abs = _resolve_abs(wt_cand)
+        wt_cmp = _norm_compare(wt_abs)
+        if main_root and _norm_compare(main_root) == wt_cmp:
+            return False
+        if active_seal and not was_cleanly_removed:
+            for sealed_k, sealed_v in (active_seal.get("worktree_seals") or {}).items():
+                s_root = str((sealed_v or {}).get("repo_root") or sealed_k)
+                if s_root and _norm_compare(s_root) == wt_cmp and os.path.isdir(s_root):
+                    return False
+        base_head = str((state.get("baseline") or {}).get("head") or "")
+        branch_changes = _diff_branch_in_main_repo(
+            main_root, base_head, branch_hint, settings, artifact_dir, wt_abs, timeout=timeout
+        )
+        if branch_changes:
+            state.setdefault("tracked_worktrees", {})[wt_abs] = {
+                "repo_root": wt_abs,
+                "head": base_head,
+                "branch": branch_hint,
+                "dirty_hashes": {},
+                "git_ok": True,
+                "created_step": int(event_step),
+            }
+            state.setdefault("pending_worktree_code", {}).setdefault(wt_cmp, {}).update(branch_changes)
+            return True
+        if has_trailing_cmd:
+            state.setdefault("tracked_worktrees", {})[wt_abs] = {
+                "repo_root": wt_abs,
+                "head": base_head,
+                "branch": branch_hint,
+                "dirty_hashes": {},
+                "git_ok": True,
+                "created_step": int(event_step),
+            }
+            state.setdefault("pending_worktree_code", {}).setdefault(wt_cmp, {})[
+                _norm_posix(f"{wt_abs}/__worktree_removed_before_pass__")
+            ] = "__UNVERIFIED__"
+            return True
+        return False
+
+    wt_root = git_repo_root(wt_cand, timeout=timeout)
+    if not wt_root:
+        return False
+    wt_root_abs = _resolve_abs(wt_root)
+    wt_cmp = _norm_compare(wt_root_abs)
+
+    if from_add and wt_cmp in clean_removed:
+        was_cleanly_removed = True
+        clean_removed.pop(wt_cmp, None)
+        state["cleanly_removed_worktrees"] = clean_removed
+
+    if main_root and _norm_compare(main_root) == wt_cmp:
+        return False
+
+    tracked: dict[str, Any] = state.setdefault("tracked_worktrees", {})
+    existing_tracked_key = ""
+    for existing_k in tracked.keys():
+        if _norm_compare(existing_k) == wt_cmp:
+            existing_tracked_key = existing_k
+            break
+    if existing_tracked_key:
+        if from_add and was_cleanly_removed:
+            # Reused pre-PASS worktree path after prior clean removal -> replace stale entry cleanly.
+            tracked.pop(existing_tracked_key, None)
+        elif from_add:
+            old_snap = tracked.get(existing_tracked_key) or {}
+            old_created = old_snap.get("created_step", -1)
+            old_created_int = old_created if isinstance(old_created, int) and not isinstance(old_created, bool) else -1
+            if not live_add and old_created_int >= 0 and event_step >= 0 and int(event_step) <= old_created_int:
+                # Historical transcript replay of the same `git worktree add` already registered.
+                return False
+            # R6 HIGH-1 (POC B): `git worktree add` superseded an UN-RETIRED tracked worktree at the
+            # exact same path (e.g. `edit + commit + push + merge + remove + branch -D + worktree add`).
+            # Audit old branch / preserve pending mutations and store into non-clearable superseded latch!
+            tracked.pop(existing_tracked_key, None)
+            pending_wt = state.setdefault("pending_worktree_code", {})
+            old_changes = dict(_get_pending_wt(pending_wt, existing_tracked_key))
+            old_brc_raw = old_snap.get("branch_reflog_count", -1)
+            old_brc = old_brc_raw if isinstance(old_brc_raw, int) and not isinstance(old_brc_raw, bool) else -1
+            old_changes.update(
+                _diff_branch_in_main_repo(
+                    main_root,
+                    str(old_snap.get("head") or ""),
+                    str(old_snap.get("branch") or ""),
+                    settings,
+                    artifact_dir,
+                    existing_tracked_key,
+                    branch_reflog_count=old_brc,
+                    branch_reflog_prefix_sha=str(old_snap.get("branch_reflog_prefix_sha") or ""),
+                    timeout=timeout,
+                )
+            )
+            superseded = state.setdefault("superseded_worktree_code", {})
+            if old_changes:
+                superseded.setdefault(wt_cmp, {}).update(old_changes)
+            else:
+                superseded.setdefault(wt_cmp, {})[
+                    _norm_posix(f"{existing_tracked_key}/__worktree_removed_before_pass__")
+                ] = "__UNVERIFIED__"
+            _pop_pending_wt(pending_wt, existing_tracked_key)
+        else:
+            return False
+
+    if active_seal and not (from_add and was_cleanly_removed):
+        for sealed_k, sealed_v in (active_seal.get("worktree_seals") or {}).items():
+            s_root = str((sealed_v or {}).get("repo_root") or sealed_k)
+            if s_root and _norm_compare(s_root) == wt_cmp:
+                if not from_add:
+                    return False
+                # R5 HIGH-2 / R6 HIGH-1: `git worktree add` superseded an UN-RETIRED sealed worktree path in
+                # the same command (e.g. `edit + commit + push + remove + re-add` at the exact same path).
+                # Audit the old sealed worktree and latch into non-clearable superseded_worktree_code!
+                wt_prefix = _resolve_abs(s_root)
+                wt_reviewed = _reviewed_rel_for_repo(active_seal, sealed_v or {})
+                brc_raw = (sealed_v or {}).get("branch_reflog_count", -1)
+                brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+                old_branch_changes = dict(_get_pending_wt(state.get("pending_sealed_worktree_code") or {}, wt_prefix))
+                old_branch_changes.update(
+                    _diff_sealed_branch_in_main_repo(
+                        main_root,
+                        str((sealed_v or {}).get("head") or ""),
+                        str((sealed_v or {}).get("branch") or ""),
+                        wt_reviewed,
+                        settings,
+                        artifact_dir,
+                        wt_prefix,
+                        branch_reflog_count=brc,
+                        branch_reflog_prefix_sha=str((sealed_v or {}).get("branch_reflog_prefix_sha") or ""),
+                        timeout=timeout,
+                    )
+                )
+                superseded = state.setdefault("superseded_worktree_code", {})
+                if old_branch_changes:
+                    superseded.setdefault(wt_cmp, {}).update(old_branch_changes)
+                else:
+                    superseded.setdefault(wt_cmp, {})[
+                        _norm_posix(f"{wt_prefix}/__worktree_removed_before_pass__")
+                    ] = "__UNVERIFIED__"
+                break
+
+    if from_add:
+        snap = _snapshot_new_worktree_baseline(wt_root_abs, settings, artifact_dir, timeout=timeout)
+        if branch_hint and not snap.get("branch"):
+            snap["branch"] = branch_hint
+    else:
+        snap = snapshot_git_baseline(wt_root_abs, settings, artifact_dir, timeout=timeout)
+        wt_br = _git_current_branch(wt_root_abs, timeout=timeout)
+        snap["branch"] = wt_br
+        brc = git_ref_reflog_count(wt_root_abs, f"refs/heads/{wt_br}", timeout=timeout) if wt_br else -1
+        snap["branch_reflog_count"] = brc
+        bp = _reflog_prefix_digest(wt_root_abs, f"refs/heads/{wt_br}", brc, timeout=timeout) if (wt_br and brc > 0) else ""
+        snap["branch_reflog_prefix_sha"] = "" if bp == "__ERROR__" else bp
+        if exclude_abs_file and snap.get("dirty_hashes"):
+            try:
+                rel = _norm_posix(os.path.relpath(_resolve_abs(exclude_abs_file), wt_root_abs))
+                snap["dirty_hashes"].pop(rel, None)
+            except Exception:
+                pass
+
+    if not snap.get("repo_root") or not snap.get("git_ok"):
+        return False
+    snap["created_step"] = int(event_step)
+    tracked[wt_root_abs] = snap
+    return True
+
+
+def _sync_tracked_worktrees_from_scan(
+    state: dict[str, Any],
+    scan: dict[str, Any],
+    cwd: str,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    active_seal: dict[str, Any] | None = None,
+    timeout: float = 4.0,
+) -> bool:
+    """Ensure worktrees created via `git worktree add` in the transcript are registered.
+
+    Skips historical `worktree_add_events` at or before a worktree's clean-retirement watermark
+    so transcript replays never un-retire or falsely supersede cleanly reused paths (R5/R7 HIGH-1).
+    """
+    changed = False
+    seal_step = _strict_nonneg_int((active_seal or {}).get("reply_step"))
+    min_step = seal_step if seal_step is not None else -1
+    main_root = str((state.get("baseline") or {}).get("repo_root") or "")
+    clean_removed = _get_clean_removed_map(state)
+    watermarks = _get_step_map(state, "worktree_retired_watermarks")
+    # Snapshot pre-scan created_step map once BEFORE iterating so same-command repeats in a
+    # transcript-only scan (missed PostToolUse) still fire live_add=True on the 2nd add (R8 MEDIUM-1).
+    initial_created_by_wt: dict[str, int] = {}
+    for ex_k, ex_snap in (state.get("tracked_worktrees") or {}).items():
+        raw_c = (ex_snap or {}).get("created_step", -1)
+        if isinstance(raw_c, int) and not isinstance(raw_c, bool):
+            initial_created_by_wt[_norm_compare(ex_k)] = raw_c
+    resolved_dyn_steps = {
+        int(s) for s in (state.get("dynamic_fallback_resolved_steps") or []) if isinstance(s, int) and not isinstance(s, bool)
+    }
+    seen_in_planner_step: set[tuple[int, str]] = set()
+    for item in scan.get("worktree_add_events") or []:
+        if len(item) >= 6:
+            planner_step, result_step, wt_cand, branch_hint, has_trailing_cmd, is_dynamic = item[:6]
+        else:
+            planner_step, result_step, wt_cand, branch_hint, has_trailing_cmd = item[:5]
+            is_dynamic = False
+        p_step = int(planner_step)
+        r_step = int(result_step)
+        if p_step <= min_step:
+            continue
+        if is_dynamic and (r_step in resolved_dyn_steps or p_step in resolved_dyn_steps):
+            continue
+        wt_cmp = _norm_compare(_resolve_abs(wt_cand))
+        if wt_cmp in clean_removed:
+            retired_step = clean_removed[wt_cmp]
+            if retired_step < 0 or max(p_step, r_step) <= retired_step:
+                continue
+        if wt_cmp in watermarks and max(p_step, r_step) <= watermarks[wt_cmp]:
+            continue
+        same_cmd_key = (p_step, wt_cmp)
+        is_repeat_same_cmd = same_cmd_key in seen_in_planner_step
+        seen_in_planner_step.add(same_cmd_key)
+        pre_scan_created = initial_created_by_wt.get(wt_cmp, -1)
+        trigger_live_add = is_repeat_same_cmd and (pre_scan_created < 0 or p_step > pre_scan_created)
+        if _register_tracked_worktree(
+            state,
+            wt_cand,
+            settings,
+            artifact_dir,
+            from_add=True,
+            branch_hint=branch_hint,
+            has_trailing_cmd=bool(has_trailing_cmd),
+            main_root=main_root,
+            active_seal=active_seal,
+            event_step=p_step,
+            live_add=trigger_live_add,
+            timeout=timeout,
+        ):
+            changed = True
+    return changed
+
+
+def _check_git_repo_pre_pass(
+    repo_snap: dict[str, Any],
+    settings: dict[str, Any],
+    artifact_dir: str,
+    key_prefix: str = "",
+    git_timeout: float = 8.0,
+    ignore_external_head_move: bool = False,
+) -> tuple[dict[str, str], list[str], bool]:
+    """Check one git repo or tracked worktree for unreviewed code changes before PASS.
+
+    Clean remote fast-forward pulls (`git pull --ff-only`, `git merge --ff-only origin/...`)
+    advancing HEAD without local commits are ignored so concurrent peer PR merges on a shared
+    main checkout (e.g. `dev`/`master`) never pollute another agent's review scope.
+    """
+    repo_root = str(repo_snap.get("repo_root") or "")
+    if not repo_root or not os.path.isdir(repo_root):
+        return {}, [], False
+
+    base_head = str(repo_snap.get("head") or "")
+    base_reflog_raw = repo_snap.get("reflog_count", -1)
+    base_reflog_count = (
+        base_reflog_raw
+        if isinstance(base_reflog_raw, int) and not isinstance(base_reflog_raw, bool)
+        else -1
+    )
+    base_dirty: dict[str, str] = repo_snap.get("dirty_hashes") or {}
+    base_prefix_sha = str(repo_snap.get("reflog_prefix_sha") or "")
+    root_path = Path(repo_root)
+
+    if not ignore_external_head_move and not _verify_repo_identity(repo_root, repo_snap, timeout=git_timeout):
+        return {}, [], False
+
+    rc_head, out_head = _run_git(repo_root, ["rev-parse", "HEAD"], timeout=git_timeout)
+    if rc_head == -1 or (base_head and rc_head != 0):
+        return {}, [], False
+    cur_head = out_head.decode("utf-8", "replace").strip() if rc_head == 0 else ""
+
+    diff_from_base: set[str] = set()
+    rc_d = 0
+    if not ignore_external_head_move:
+        if base_head:
+            if cur_head and cur_head != base_head:
+                clean_ff_pull = _is_clean_remote_ff_pull(
+                    repo_root,
+                    base_head,
+                    cur_head,
+                    pass_reflog_count=base_reflog_count,
+                    timeout=git_timeout,
+                )
+                if not clean_ff_pull:
+                    rc_d, out_d = _run_git(
+                        repo_root,
+                        ["diff", "--name-only", "-z", base_head, cur_head],
+                        timeout=git_timeout,
+                    )
+                    if rc_d == 0:
+                        diff_from_base = set(_parse_nul_paths(out_d))
+        else:
+            # Handle unborn repo where the first commit was created during this turn.
+            if cur_head:
+                rc_d, out_d = _run_git(
+                    repo_root,
+                    ["diff", "--name-only", "-z", EMPTY_TREE_SHA, cur_head],
+                    timeout=git_timeout,
+                )
+                if rc_d == 0:
+                    diff_from_base = set(_parse_nul_paths(out_d))
+
+    rc_st, out_st = _run_git(
+        repo_root, ["status", "--porcelain=v1", "-z", "-uall"], timeout=git_timeout
+    )
+    cur_dirty = set(_parse_porcelain_z(out_st)) if rc_st == 0 else set()
+    git_ok = (rc_st == 0) and (rc_d == 0)
+    if not git_ok:
+        return {}, [], False
+
+    def _fmt_key(rel: str) -> str:
+        return _norm_posix(f"{key_prefix}/{rel}") if key_prefix else rel
+
+    changed_code: dict[str, str] = {}
+    changed_docs: list[str] = []
+    candidates = diff_from_base | cur_dirty | set(base_dirty.keys())
+    for rel in sorted(candidates):
+        if is_ignored_path(rel, settings, artifact_dir, base_dir=repo_root):
+            continue
+        cur_hash = file_sha256(root_path / rel)
+        if rel in base_dirty:
+            if cur_hash == base_dirty[rel]:
+                continue
+        else:
+            if rel not in diff_from_base and rel not in cur_dirty:
+                continue
+
+        k = _fmt_key(rel)
+        if is_doc_file(rel, settings):
+            changed_docs.append(k)
+        else:
+            changed_code[k] = cur_hash
+
+    # Reflog-delta & prefix-digest audit (R6 HIGH-3 / R7 HIGH-2): catch hidden commits/merges even if HEAD
+    # was reset back to base_head OR reflog was replaced/padded.
+    if not ignore_external_head_move and base_head and base_reflog_count >= 0:
+        audit_code, audit_ok = _audit_pre_pass_reflog_delta(
+            repo_root,
+            "HEAD",
+            base_head,
+            cur_head,
+            base_reflog_count,
+            settings,
+            artifact_dir,
+            _fmt_key,
+            expected_prefix_sha=base_prefix_sha,
+            timeout=git_timeout,
+        )
+        if not audit_ok:
+            return {}, [], False
+        for k, v in audit_code.items():
+            if k not in changed_code:
+                changed_code[k] = v
+
+    return changed_code, changed_docs, True
+
+
+def _refresh_pending_worktree_code(
+    state: dict[str, Any],
+    settings: dict[str, Any],
+    artifact_dir: str,
+    active_seal: dict[str, Any] | None = None,
+    cmd_line: str = "",
+    step_idx: int = -1,
+    timeout: float = 4.0,
+) -> None:
+    """Latch non-doc changes inside tracked worktrees so pre-PASS deletion cannot erase them."""
+    tracked: dict[str, Any] = state.get("tracked_worktrees") or {}
+    if not tracked:
+        return
+    main_root = str((state.get("baseline") or {}).get("repo_root") or "")
+    pending: dict[str, dict[str, str]] = state.setdefault("pending_worktree_code", {})
+    clean_removed = _get_clean_removed_map(state)
+    watermarks = _get_step_map(state, "worktree_retired_watermarks")
+    for wt_root_abs, wt_snap in sorted(tracked.items()):
+        wt_cmp = _norm_compare(wt_root_abs)
+        if not os.path.isdir(wt_root_abs):
+            # Worktree disappeared before PASS!
+            # 1. Preserve any previously latched unreviewed code.
+            if _get_pending_wt(pending, wt_root_abs):
+                continue
+            # 2. Check if its branch still exists in main_repo with new commits.
+            brc_raw = (wt_snap or {}).get("branch_reflog_count", -1)
+            brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+            branch_changes = _diff_branch_in_main_repo(
+                main_root,
+                str((wt_snap or {}).get("head") or ""),
+                str((wt_snap or {}).get("branch") or ""),
+                settings,
+                artifact_dir,
+                wt_root_abs,
+                branch_reflog_count=brc,
+                branch_reflog_prefix_sha=str((wt_snap or {}).get("branch_reflog_prefix_sha") or ""),
+                timeout=timeout,
+            )
+            if branch_changes:
+                pending[wt_cmp] = branch_changes
+                continue
+            # 3. Never retroactively poison a worktree already cleanly retired on a prior cleanup command (R3/R5 HIGH-1).
+            if wt_cmp in clean_removed:
+                continue
+            if cmd_line and _is_pure_cleanup_worktree_remove_cmd(cmd_line):
+                retired_s = max(clean_removed.get(wt_cmp, -1), int(step_idx))
+                clean_removed[wt_cmp] = retired_s
+                watermarks[wt_cmp] = max(watermarks.get(wt_cmp, -1), retired_s)
+                continue
+            # 4. Fail closed if disappeared during a compound/non-cleanup command
+            # (prevents `edit && commit && push && git worktree remove` in one run_command).
+            if cmd_line:
+                pending[wt_cmp] = {
+                    _norm_posix(f"{wt_root_abs}/__worktree_removed_before_pass__"): "__UNVERIFIED__"
+                }
+            continue
+        # Directory exists again (or still exists) -> ensure it is not marked cleanly removed (R4 HIGH-1).
+        clean_removed.pop(wt_cmp, None)
+        wt_code, _wt_docs, wt_ok = _check_git_repo_pre_pass(
+            wt_snap,
+            settings,
+            artifact_dir,
+            key_prefix=wt_root_abs,
+            git_timeout=timeout,
+            ignore_external_head_move=False,
+        )
+        if wt_ok:
+            if wt_code:
+                pending[wt_cmp] = wt_code
+            else:
+                _pop_pending_wt(pending, wt_root_abs)
+        elif not _get_pending_wt(pending, wt_root_abs):
+            # Fail closed on identity/reflog tampering or git failure so subsequent removal cannot erase it (R7 HIGH-2).
+            pending[wt_cmp] = {
+                _norm_posix(f"{wt_root_abs}/__git_verification_failed__"): "__UNVERIFIED__"
+            }
+    state["cleanly_removed_worktrees"] = clean_removed
+    state["worktree_retired_watermarks"] = watermarks
+
+
+def _diff_sealed_branch_in_main_repo(
+    main_root: str,
+    pass_head: str,
+    branch_name: str,
+    reviewed_rel_hashes: dict[str, str],
+    settings: dict[str, Any],
+    artifact_dir: str,
+    key_prefix: str,
+    branch_reflog_count: int = -1,
+    branch_reflog_prefix_sha: str = "",
+    timeout: float = 4.0,
+) -> dict[str, str]:
+    """Check if a deleted sealed worktree's branch has unreviewed post-PASS commits in main_repo."""
+    if not main_root or not os.path.isdir(main_root) or not pass_head or not branch_name:
+        return {}
+    ref = f"refs/heads/{branch_name}"
+    rc_v, out_v = _run_git(main_root, ["rev-parse", "--verify", ref], timeout=timeout)
+    if rc_v == -1:
+        # Fail closed on transient git timeout/error (R10 MEDIUM-1).
+        return {_norm_posix(f"{key_prefix}/__git_verification_failed__"): "__UNVERIFIED__"}
+    if rc_v != 0:
+        return {}
+    tip = out_v.decode("utf-8", "replace").strip()
+    if not tip:
+        return {}
+    flagged: dict[str, str] = {}
+    if tip != pass_head:
+        diff_base = _effective_rebase_diff_base(
+            main_root,
+            ref,
+            pass_head,
+            tip,
+            reviewed_rel_hashes,
+            settings,
+            artifact_dir,
+            pass_reflog_count=branch_reflog_count,
+            timeout=timeout,
+        )
+        rc_d, out_d = _run_git(main_root, ["diff", "--name-only", "-z", diff_base, tip], timeout=timeout)
+        if rc_d != 0:
+            # Fail closed on transient git diff failure (R7 MEDIUM-2).
+            return {_norm_posix(f"{key_prefix}/__git_verification_failed__"): "__UNVERIFIED__"}
+        pre_turn_pr_files = (
+            _pre_pass_pr_files(main_root, pass_head, diff_base, timeout=timeout)
+            if diff_base != pass_head
+            else set()
+        )
+        if pre_turn_pr_files is None:
+            return {_norm_posix(f"{key_prefix}/__git_verification_failed__"): "__UNVERIFIED__"}
+
+        def _check_rel_at_tip(rel: str) -> None:
+            if is_ignored_path(rel, settings, artifact_dir, base_dir=main_root) or is_doc_file(rel, settings):
+                return
+            rc_b, out_b = _run_git(main_root, ["show", f"{tip}:{rel}"], timeout=timeout)
+            if rc_b == 0:
+                blob_sha = hashlib.sha256(out_b).hexdigest()
+                expected = reviewed_rel_hashes.get(rel)
+                if expected is not None:
+                    if blob_sha == expected:
+                        return
+                    if os.name == "nt" and b"\r\n" not in out_b:
+                        if hashlib.sha256(out_b.replace(b"\n", b"\r\n")).hexdigest() == expected:
+                            return
+                elif (
+                    pre_turn_pr_files
+                    and rel in pre_turn_pr_files
+                    and _blob_matches_rev(main_root, tip, pass_head, rel, timeout=timeout)
+                ):
+                    return
+                flagged[_norm_posix(f"{key_prefix}/{rel}")] = blob_sha
+            elif rc_b == -1:
+                flagged[_norm_posix(f"{key_prefix}/__git_verification_failed__")] = "__UNVERIFIED__"
+            else:
+                if reviewed_rel_hashes.get(rel) == "__DELETED__":
+                    return
+                if (
+                    pre_turn_pr_files
+                    and rel in pre_turn_pr_files
+                    and _blob_matches_rev(main_root, tip, pass_head, rel, timeout=timeout)
+                ):
+                    return
+                flagged[_norm_posix(f"{key_prefix}/{rel}")] = "__DELETED__"
+
+        for rel in sorted(set(_parse_nul_paths(out_d))):
+            _check_rel_at_tip(rel)
+
+        # Anti-bypass invariant (R3 HIGH-3 / R8 HIGH-3): when rebased onto remote `onto_sha` (diff_base != pass_head),
+        # verify EVERY reviewed file AND every pre-turn PR file still matches its pre-rebase content at `tip`.
+        if diff_base != pass_head:
+            for rel in sorted(reviewed_rel_hashes.keys()):
+                _check_rel_at_tip(rel)
+            for rel in sorted(pre_turn_pr_files):
+                if rel not in reviewed_rel_hashes:
+                    _check_rel_at_tip(rel)
+
+    # Reflog-delta & prefix-digest audit on branch ref (R6 HIGH-3 / R7 HIGH-2).
+    if branch_reflog_count >= 0:
+        audit_code, audit_ok = _audit_post_pass_reflog_delta(
+            main_root,
+            ref,
+            pass_head,
+            tip,
+            branch_reflog_count,
+            reviewed_rel_hashes,
+            settings,
+            artifact_dir,
+            lambda rel: _norm_posix(f"{key_prefix}/{rel}"),
+            expected_prefix_sha=branch_reflog_prefix_sha,
+            timeout=timeout,
+        )
+        if not audit_ok:
+            flagged[_norm_posix(f"{key_prefix}/__git_verification_failed__")] = "__UNVERIFIED__"
+        else:
+            for k, v in audit_code.items():
+                if k not in flagged:
+                    flagged[k] = v
+
+    return flagged
+
+
+def _refresh_pending_sealed_worktree_code(
+    state: dict[str, Any],
+    active_seal: dict[str, Any] | None,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    cmd_line: str = "",
+    step_idx: int = -1,
+    timeout: float = 4.0,
+) -> None:
+    """Monitor already-sealed worktrees post-PASS so shell edit + remove cannot evade Stop."""
+    if not isinstance(active_seal, dict):
+        return
+    wt_seals = active_seal.get("worktree_seals") or {}
+    if not wt_seals:
+        return
+    main_root = str(
+        (active_seal.get("main_repo") or {}).get("repo_root")
+        or (state.get("baseline") or {}).get("repo_root")
+        or ""
+    )
+    pending_sealed: dict[str, dict[str, str]] = state.setdefault("pending_sealed_worktree_code", {})
+    clean_removed = _get_clean_removed_map(state)
+    watermarks = _get_step_map(state, "worktree_retired_watermarks")
+    tracked_cmps = {_norm_compare(k) for k in (state.get("tracked_worktrees") or {}).keys()}
+    for wt_key, wt_seal in sorted(wt_seals.items()):
+        wt_root = str((wt_seal or {}).get("repo_root") or wt_key)
+        if not wt_root:
+            continue
+        wt_prefix = _resolve_abs(wt_root)
+        wt_cmp = _norm_compare(wt_prefix)
+        if wt_cmp in tracked_cmps:
+            # Path has been reused by a newer post-PASS tracked worktree (owned by tracked_worktrees).
+            continue
+        wt_reviewed = _reviewed_rel_for_repo(active_seal, wt_seal or {})
+        if os.path.isdir(wt_prefix):
+            clean_removed.pop(wt_cmp, None)
+            wt_code, _wt_docs, wt_ok = _check_git_repo_post_pass(
+                wt_seal or {}, wt_reviewed, settings, artifact_dir, key_prefix=wt_prefix, git_timeout=timeout
+            )
+            if wt_ok:
+                if wt_code:
+                    pending_sealed[wt_cmp] = wt_code
+                else:
+                    _pop_pending_wt(pending_sealed, wt_prefix)
+            elif not _get_pending_wt(pending_sealed, wt_prefix):
+                pending_sealed[wt_cmp] = {
+                    _norm_posix(f"{wt_prefix}/__git_verification_failed__"): "__UNVERIFIED__"
+                }
+        else:
+            # Sealed worktree was removed!
+            # 1. Preserve any previously latched post-PASS mutations.
+            if _get_pending_wt(pending_sealed, wt_prefix):
+                continue
+            # 2. Check if its branch still exists in main_repo with unreviewed post-PASS commits.
+            brc_raw = (wt_seal or {}).get("branch_reflog_count", -1)
+            brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+            branch_changes = _diff_sealed_branch_in_main_repo(
+                main_root,
+                str((wt_seal or {}).get("head") or ""),
+                str((wt_seal or {}).get("branch") or ""),
+                wt_reviewed,
+                settings,
+                artifact_dir,
+                wt_prefix,
+                branch_reflog_count=brc,
+                branch_reflog_prefix_sha=str((wt_seal or {}).get("branch_reflog_prefix_sha") or ""),
+                timeout=timeout,
+            )
+            if branch_changes:
+                pending_sealed[wt_cmp] = branch_changes
+                continue
+            # 3. Never retroactively poison a worktree already cleanly retired on a prior cleanup command (R3/R5 HIGH-1).
+            if wt_cmp in clean_removed:
+                continue
+            if cmd_line and _is_pure_cleanup_worktree_remove_cmd(cmd_line):
+                retired_s = max(clean_removed.get(wt_cmp, -1), int(step_idx))
+                clean_removed[wt_cmp] = retired_s
+                watermarks[wt_cmp] = max(watermarks.get(wt_cmp, -1), retired_s)
+                continue
+            # 4. Fail closed if removed during a non-cleanup mutating command
+            # (prevents `echo evil > wt/x.py && git commit && git push && git worktree remove wt`).
+            if cmd_line:
+                pending_sealed[wt_cmp] = {
+                    _norm_posix(f"{wt_prefix}/__worktree_removed_before_pass__"): "__UNVERIFIED__"
+                }
+    state["cleanly_removed_worktrees"] = clean_removed
+    state["worktree_retired_watermarks"] = watermarks
+
+
+def compute_active_code_changes(
+    cwd: str,
+    state: dict[str, Any],
+    scan: dict[str, Any],
+    settings: dict[str, Any],
+    artifact_dir: str,
+    git_timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Compute unreviewed code changes: full turn diff before PASS, or post-PASS delta after PASS."""
+    seal = _get_valid_pass_seal(state, scan)
+    _sync_tracked_worktrees_from_scan(
+        state, scan, cwd, settings, artifact_dir, active_seal=seal, timeout=min(git_timeout, 4.0)
+    )
+    if seal is None:
+        if _is_turn_provably_readonly(state, scan):
+            return {
+                "code_files": [],
+                "doc_files": [],
+                "code_hashes": {},
+                "fingerprint": "",
+                "git_ok": True,
+                "sealed": False,
+            }
+        res = compute_code_changes(
+            cwd,
+            state,
+            settings,
+            artifact_dir,
+            extra_edit_paths=scan.get("edit_paths") or [],
+            git_timeout=git_timeout,
+            ignore_external_head_move=_ignore_external_head_move(state, scan),
+        )
+        res["sealed"] = False
+        return res
+
+    post_code: dict[str, str] = {}
+    post_docs: list[str] = []
+    all_git_ok = True
+
+    main_seal = seal.get("main_repo") or {}
+    main_root = str(main_seal.get("repo_root") or "")
+    main_reviewed = _reviewed_rel_for_repo(seal, main_seal)
+    main_code, main_docs, main_ok = _check_git_repo_post_pass(
+        main_seal, main_reviewed, settings, artifact_dir, key_prefix="", git_timeout=git_timeout
+    )
+    post_code.update(main_code)
+    post_docs.extend(main_docs)
+    if not main_ok:
+        all_git_ok = False
+        post_code.update(_fallback_disk_check_failed_repo(main_seal, main_reviewed, key_prefix=""))
+
+    main_root_cmp = _norm_compare(main_root) if main_root else ""
+    tracked_wt_cmps: set[str] = {_norm_compare(k) for k in (state.get("tracked_worktrees") or {}).keys()}
+    wt_root_by_cmp: dict[str, str] = {}
+    pending_sealed: dict[str, dict[str, str]] = state.get("pending_sealed_worktree_code") or {}
+    for wt_key, wt_seal in sorted((seal.get("worktree_seals") or {}).items()):
+        wt_root = str((wt_seal or {}).get("repo_root") or wt_key)
+        if main_root_cmp and _norm_compare(wt_root) == main_root_cmp:
+            continue
+        wt_prefix = _resolve_abs(wt_root)
+        wt_cmp = _norm_compare(wt_prefix)
+        wt_root_by_cmp[wt_cmp] = wt_prefix
+        if wt_cmp in tracked_wt_cmps:
+            # Path was reused by a newer post-PASS tracked worktree; preserve any old latched sealed
+            # mutations, and let the tracked_worktrees loop below evaluate the new worktree.
+            latched_s = _get_pending_wt(pending_sealed, wt_prefix)
+            if latched_s:
+                post_code.update(latched_s)
+            continue
+        wt_reviewed = _reviewed_rel_for_repo(seal, wt_seal or {})
+        if os.path.isdir(wt_prefix):
+            wt_code, wt_docs, wt_ok = _check_git_repo_post_pass(
+                wt_seal or {}, wt_reviewed, settings, artifact_dir, key_prefix=wt_prefix, git_timeout=git_timeout
+            )
+            post_code.update(wt_code)
+            post_docs.extend(wt_docs)
+            if not wt_ok:
+                all_git_ok = False
+                post_code.update(_fallback_disk_check_failed_repo(wt_seal or {}, wt_reviewed, key_prefix=wt_prefix))
+        else:
+            # Sealed worktree was removed: surface any latched post-PASS mutations or unreviewed branch diff.
+            latched_s = _get_pending_wt(pending_sealed, wt_prefix)
+            if latched_s:
+                post_code.update(latched_s)
+            else:
+                brc_raw = (wt_seal or {}).get("branch_reflog_count", -1)
+                brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+                post_code.update(
+                    _diff_sealed_branch_in_main_repo(
+                        main_root,
+                        str((wt_seal or {}).get("head") or ""),
+                        str((wt_seal or {}).get("branch") or ""),
+                        wt_reviewed,
+                        settings,
+                        artifact_dir,
+                        wt_prefix,
+                        branch_reflog_count=brc,
+                        branch_reflog_prefix_sha=str((wt_seal or {}).get("branch_reflog_prefix_sha") or ""),
+                        timeout=git_timeout,
+                    )
+                )
+
+    # Any NEW worktrees created/touched AFTER PASS (including reused paths after clean removal; R4 HIGH-1).
+    pending_wt: dict[str, dict[str, str]] = state.get("pending_worktree_code") or {}
+    for wt_root_abs, wt_snap in sorted((state.get("tracked_worktrees") or {}).items()):
+        wt_cmp = _norm_compare(wt_root_abs)
+        if main_root_cmp and wt_cmp == main_root_cmp:
+            continue
+        wt_root_by_cmp[wt_cmp] = wt_root_abs
+        if os.path.isdir(wt_root_abs):
+            wt_code, wt_docs, wt_ok = _check_git_repo_pre_pass(
+                wt_snap, settings, artifact_dir, key_prefix=wt_root_abs, git_timeout=git_timeout
+            )
+            if wt_ok:
+                post_code.update(wt_code)
+                post_docs.extend(wt_docs)
+            else:
+                all_git_ok = False
+                latched = _get_pending_wt(pending_wt, wt_root_abs)
+                if latched:
+                    post_code.update(latched)
+                else:
+                    post_code[_norm_posix(f"{wt_root_abs}/__git_verification_failed__")] = "__UNVERIFIED__"
+        else:
+            # Post-PASS worktree deleted BEFORE its own PASS seal -> retain latched code or branch diff.
+            latched = _get_pending_wt(pending_wt, wt_root_abs)
+            if latched:
+                post_code.update(latched)
+            else:
+                brc_raw = (wt_snap or {}).get("branch_reflog_count", -1)
+                brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+                post_code.update(
+                    _diff_branch_in_main_repo(
+                        main_root,
+                        str((wt_snap or {}).get("head") or ""),
+                        str((wt_snap or {}).get("branch") or ""),
+                        settings,
+                        artifact_dir,
+                        wt_root_abs,
+                        branch_reflog_count=brc,
+                        branch_reflog_prefix_sha=str((wt_snap or {}).get("branch_reflog_prefix_sha") or ""),
+                        timeout=git_timeout,
+                    )
+                )
+
+    # Non-clearable superseded worktree latches (R5 HIGH-2 / R6 HIGH-1 POC B).
+    for sup_map in (state.get("superseded_worktree_code") or {}).values():
+        if isinstance(sup_map, dict):
+            post_code.update(sup_map)
+
+    # Non-git files reviewed at PASS: detect post-PASS shell edits OR deletions.
+    for abs_p, reviewed_hash in sorted((seal.get("non_git_hashes") or {}).items()):
+        if is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd):
+            continue
+        cur_hash = file_sha256(Path(abs_p))
+        if cur_hash != reviewed_hash:
+            post_code[_norm_posix(abs_p)] = cur_hash
+
+    # Any new write_file / edit_file occurring AFTER the PASS verdict ALWAYS re-arms the gate.
+    seal_reply_step = _strict_nonneg_int(seal.get("reply_step"))
+    if seal_reply_step is None:
+        seal_reply_step = -1
+    post_edit_paths: dict[str, str] = {}
+    for raw_p in list((state.get("tool_edits") or {}).keys()) + [
+        p for step, p in (scan.get("edit_events") or []) if int(step) > seal_reply_step
+    ]:
+        abs_p = _resolve_abs(raw_p, cwd)
+        if not abs_p:
+            continue
+        cmp_k = abs_p.lower() if os.name == "nt" else abs_p
+        post_edit_paths[cmp_k] = abs_p
+
+    repo_cache: dict[str, str] = {}
+    for _cmp_k, abs_p in sorted(post_edit_paths.items()):
+        if is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd):
+            continue
+        file_repo = _git_root_for_file(abs_p, repo_cache, timeout=git_timeout)
+        file_repo_cmp = _norm_compare(file_repo) if file_repo else ""
+        if main_root_cmp and file_repo_cmp == main_root_cmp:
+            key = _norm_posix(os.path.relpath(abs_p, _resolve_abs(main_root)))
+        elif file_repo_cmp and file_repo_cmp in wt_root_by_cmp:
+            canon_wt = wt_root_by_cmp[file_repo_cmp]
+            key = _norm_posix(f"{canon_wt}/{os.path.relpath(abs_p, canon_wt)}")
+        else:
+            key = _norm_posix(abs_p)
+        if is_doc_file(abs_p, settings):
+            if key not in post_docs:
+                post_docs.append(key)
+        else:
+            post_code[key] = file_sha256(Path(abs_p))
+
+    if not post_code:
+        fingerprint = ""
+    else:
+        payload = json.dumps(post_code, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        fingerprint = "sha256:" + hashlib.sha256(payload).hexdigest()[:16]
+
+    return {
+        "code_files": sorted(post_code.keys()),
+        "doc_files": sorted(set(post_docs)),
+        "code_hashes": post_code,
+        "fingerprint": fingerprint,
+        "git_ok": all_git_ok,
+        "sealed": True,
+    }
+
+
+def compute_code_changes(
+    cwd: str,
+    state: dict[str, Any],
+    settings: dict[str, Any],
+    artifact_dir: str,
+    extra_edit_paths: list[str] | None = None,
+    git_timeout: float = 8.0,
+    ignore_external_head_move: bool = False,
+) -> dict[str, Any]:
+    """Return changed non-doc code files, docs-only files, and deterministic fingerprint."""
+    baseline = state.get("baseline") or {}
+    repo_root = baseline.get("repo_root") or git_repo_root(cwd, timeout=git_timeout)
+    main_snap = dict(baseline)
+    if repo_root and not main_snap.get("repo_root"):
+        main_snap["repo_root"] = repo_root
+
+    changed_code: dict[str, str] = {}
+    changed_docs: list[str] = []
+    main_git_ok = True
+
+    if repo_root and os.path.isdir(repo_root):
+        m_code, m_docs, main_git_ok = _check_git_repo_pre_pass(
+            main_snap,
+            settings,
+            artifact_dir,
+            key_prefix="",
+            git_timeout=git_timeout,
+            ignore_external_head_move=ignore_external_head_move,
+        )
+        if main_git_ok:
+            changed_code.update(m_code)
+            changed_docs.extend(m_docs)
+        else:
+            # Fail closed on transient git failures in a known git repo (HIGH-3).
+            changed_code["__git_verification_failed__"] = "__UNVERIFIED__"
+    else:
+        main_git_ok = not bool(repo_root)
+        if not main_git_ok:
+            changed_code["__git_verification_failed__"] = "__UNVERIFIED__"
+
+    # Check all tracked worktrees owned/touched by this agent (first-class multi-agent isolation).
+    repo_root_cmp = _norm_compare(repo_root) if repo_root else ""
+    checked_wt_cmps: set[str] = set()
+    tracked_wt_roots: list[tuple[str, str]] = []
+    all_wt_git_ok = True
+    pending_wt: dict[str, dict[str, str]] = state.get("pending_worktree_code") or {}
+    for wt_root_abs, wt_snap in sorted((state.get("tracked_worktrees") or {}).items()):
+        wt_cmp = _norm_compare(wt_root_abs)
+        if repo_root_cmp and wt_cmp == repo_root_cmp:
+            continue
+        tracked_wt_roots.append((wt_root_abs, wt_cmp))
+        if os.path.isdir(wt_root_abs):
+            wt_code, wt_docs, wt_ok = _check_git_repo_pre_pass(
+                wt_snap,
+                settings,
+                artifact_dir,
+                key_prefix=wt_root_abs,
+                git_timeout=git_timeout,
+                ignore_external_head_move=False,
+            )
+            if wt_ok:
+                checked_wt_cmps.add(wt_cmp)
+                changed_code.update(wt_code)
+                changed_docs.extend(wt_docs)
+            else:
+                all_wt_git_ok = False
+                latched = _get_pending_wt(pending_wt, wt_root_abs)
+                if latched:
+                    changed_code.update(latched)
+                else:
+                    changed_code[_norm_posix(f"{wt_root_abs}/__git_verification_failed__")] = "__UNVERIFIED__"
+        else:
+            # Worktree deleted BEFORE PASS -> retain any latched unreviewed code hashes or branch diff!
+            latched = _get_pending_wt(pending_wt, wt_root_abs)
+            if latched:
+                changed_code.update(latched)
+            else:
+                brc_raw = (wt_snap or {}).get("branch_reflog_count", -1)
+                brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+                changed_code.update(
+                    _diff_branch_in_main_repo(
+                        repo_root,
+                        str((wt_snap or {}).get("head") or ""),
+                        str((wt_snap or {}).get("branch") or ""),
+                        settings,
+                        artifact_dir,
+                        wt_root_abs,
+                        branch_reflog_count=brc,
+                        branch_reflog_prefix_sha=str((wt_snap or {}).get("branch_reflog_prefix_sha") or ""),
+                        timeout=git_timeout,
+                    )
+                )
+
+    # Non-clearable superseded worktree latches (R6 HIGH-1 POC B).
+    for sup_map in (state.get("superseded_worktree_code") or {}).values():
+        if isinstance(sup_map, dict):
+            changed_code.update(sup_map)
+
+    # Merge tool-tracked + transcript-tracked edits for non-git files, deleted worktrees,
+    # or repos where git verification failed.
+    all_direct_paths: dict[str, str] = {}
+    for raw_path in list((state.get("tool_edits") or {}).keys()) + list(extra_edit_paths or []):
+        abs_p = _resolve_abs(raw_path, cwd)
+        if not abs_p:
+            continue
+        cmp_k = abs_p.lower() if os.name == "nt" else abs_p
+        all_direct_paths[cmp_k] = abs_p
+
+    repo_cache: dict[str, str] = {}
+    for _cmp_k, abs_p in sorted(all_direct_paths.items()):
+        if is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd):
+            continue
+        # Check tracked worktrees BEFORE _git_root_for_file so a deleted nested worktree
+        # (e.g. main_repo/.worktrees/pr99/...) never walks up into main_repo and gets dropped (HIGH-1).
+        matched_tracked_wt_cmp = ""
+        for wt_root_abs, wt_cmp in tracked_wt_roots:
+            if _path_is_inside_dir(abs_p, wt_root_abs):
+                matched_tracked_wt_cmp = wt_cmp
+                break
+        if matched_tracked_wt_cmp:
+            if matched_tracked_wt_cmp in checked_wt_cmps:
+                continue
+        else:
+            file_repo = _git_root_for_file(abs_p, repo_cache, timeout=git_timeout)
+            file_repo_cmp = _norm_compare(file_repo) if file_repo else ""
+            if main_git_ok and repo_root_cmp and file_repo_cmp == repo_root_cmp:
+                continue
+            if file_repo_cmp and file_repo_cmp in checked_wt_cmps:
+                continue
+        cur_hash = file_sha256(Path(abs_p))
+        norm_key = _norm_posix(abs_p)
+        if is_doc_file(abs_p, settings):
+            if norm_key not in changed_docs:
+                changed_docs.append(norm_key)
+        else:
+            changed_code[norm_key] = cur_hash
+
+    if not changed_code:
+        fingerprint = ""
+    else:
+        payload = json.dumps(changed_code, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        fingerprint = "sha256:" + hashlib.sha256(payload).hexdigest()[:16]
+
+    return {
+        "code_files": sorted(changed_code.keys()),
+        "doc_files": sorted(set(changed_docs)),
+        "code_hashes": changed_code,
+        "fingerprint": fingerprint,
+        "git_ok": main_git_ok and all_wt_git_ok,
+    }
+
+
+def _preferred_transcript_path(transcript_path: str) -> str:
+    if not transcript_path:
+        return ""
+    full_path = Path(transcript_path).with_name("transcript_full.jsonl")
+    if full_path.is_file():
+        return str(full_path)
+    return transcript_path
+
+
+def _load_full_step_content(transcript_path: str, step_index: int) -> str | None:
+    full_path = Path(transcript_path).with_name("transcript_full.jsonl")
+    if not full_path.is_file():
+        return None
+    idx_re = re.compile(rf'"step_index"\s*:\s*{step_index}\b')
+    try:
+        with full_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not idx_re.search(line):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("step_index") == step_index:
+                    return str(obj.get("content") or "")
+    except Exception:
+        pass
+    return None
+
+
+def detect_agent_identity(transcript_path: str) -> tuple[bool, bool]:
+    """Return (is_subagent, is_reviewer_subagent) from the opening transcript steps."""
+    read_path = _preferred_transcript_path(transcript_path)
+    if not read_path or not os.path.isfile(read_path):
+        return False, False
+    try:
+        with open(read_path, "r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f):
+                if idx >= 25:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    step = json.loads(line)
+                except Exception:
+                    continue
+                src = step.get("source") or ""
+                typ = step.get("type") or ""
+                if src == "USER_EXPLICIT" and typ == "USER_INPUT":
+                    return False, False
+                if src == "SYSTEM" and typ == "SYSTEM_MESSAGE":
+                    content = str(step.get("content") or "")
+                    if "content" in (step.get("truncated_fields") or []):
+                        full_c = _load_full_step_content(transcript_path, int(step.get("step_index", -1)))
+                        if full_c:
+                            content = full_c
+                    if SUBAGENT_MSG_HEADER_RE.search(content):
+                        is_rev = REVIEWER_SENTINEL in content
+                        return True, is_rev
+    except Exception:
+        pass
+    return False, False
+
+
+def find_latest_user_turn(transcript_path: str) -> tuple[int, str]:
+    """Return (step_index, content) of the latest USER_EXPLICIT USER_INPUT step."""
+    read_path = _preferred_transcript_path(transcript_path)
+    if not read_path or not os.path.isfile(read_path):
+        return -1, ""
+    latest_idx = -1
+    latest_content = ""
+    try:
+        with open(read_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "USER_EXPLICIT" not in line:
+                    continue
+                try:
+                    step = json.loads(line)
+                except Exception:
+                    continue
+                if step.get("source") == "USER_EXPLICIT" and step.get("type") == "USER_INPUT":
+                    idx = int(step.get("step_index", -1))
+                    if idx >= latest_idx:
+                        latest_idx = idx
+                        latest_content = str(step.get("content") or "")
+    except Exception:
+        pass
+    return latest_idx, latest_content
+
+
+def _is_reviewer_invocation(args: dict[str, Any], settings: dict[str, Any]) -> bool:
+    """Require BOTH the reviewer sentinel (arming PreToolUse read-only guard) AND reviewer type/role."""
+    type_name = _unquote_arg(args.get("TypeName") or args.get("typeName") or "").lower()
+    role = _unquote_arg(args.get("Role") or args.get("role") or "").lower()
+    prompt = _unquote_arg(args.get("Prompt") or args.get("prompt") or "")
+
+    if REVIEWER_SENTINEL not in prompt:
+        return False
+
+    type_names = {t.lower() for t in settings.get("reviewer_type_names", [])}
+    if type_name and type_name in type_names:
+        return True
+    for kw in settings.get("reviewer_role_keywords", []):
+        if kw and kw.lower() in role:
+            return True
+    return False
+
+
+def _strict_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, str) and val.strip().isdigit():
+        return int(val.strip())
+    return None
+
+
+def _parse_verdict_obj(obj: Any, settings: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(obj, dict):
+        return None
+    verdict = str(obj.get("verdict") or "").upper()
+    counts = obj.get("counts")
+    if verdict not in ("PASS", "FAIL") or not isinstance(counts, dict):
+        return None
+    high = _strict_nonneg_int(counts.get("high"))
+    medium = _strict_nonneg_int(counts.get("medium"))
+    low = _strict_nonneg_int(counts.get("low", 0))
+    plan_gaps = _strict_nonneg_int(obj.get("plan_gaps"))
+    if high is None or medium is None or low is None or plan_gaps is None:
+        return None
+    round_num = _strict_nonneg_int(obj.get("round", 0))
+    fail_on_plan = bool(settings.get("fail_on_plan_gaps", True))
+    passed = (
+        verdict == "PASS"
+        and high == 0
+        and medium == 0
+        and (not fail_on_plan or plan_gaps == 0)
+    )
+    return {
+        "verdict": verdict,
+        "high": high,
+        "medium": medium,
+        "low": low,
+        "plan_gaps": plan_gaps,
+        "round": round_num if round_num is not None else 0,
+        "plan_source": str(obj.get("plan_source") or ""),
+        "passed": passed,
+    }
+
+
+def _parse_verdict_from_text(text: str, settings: dict[str, Any]) -> dict[str, Any] | None:
+    # Prefer dedicated adversarial-review-verdict fences; if any exist, ONLY evaluate
+    # the last one so a malformed verdict never falls back to an earlier quoted example.
+    named = VERDICT_NAMED_FENCE_RE.findall(text)
+    if named:
+        try:
+            obj = json.loads(named[-1])
+        except Exception:
+            return None
+        return _parse_verdict_obj(obj, settings)
+
+    # Fallback only when zero adversarial-review-verdict fences are present.
+    generic = VERDICT_JSON_FENCE_RE.findall(text)
+    for raw_json in reversed(generic):
+        try:
+            obj = json.loads(raw_json)
+        except Exception:
+            continue
+        parsed = _parse_verdict_obj(obj, settings)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def scan_transcript_reviews(
+    transcript_path: str,
+    turn_start_step: int,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    cwd: str = "",
+) -> dict[str, Any]:
+    """Extract verified reviewer subagent spawns, replies, verdicts, and confirmed code edit steps."""
+    result: dict[str, Any] = {
+        "last_code_edit_step": -1,
+        "edit_paths": [],
+        "edit_events": [],  # list of (planner_step, abs_path)
+        "worktree_add_events": [],  # list of (planner_step, result_step, resolved_wt_path, branch_hint, has_trailing_cmd)
+        "planner_responses": 0,
+        "has_code_edit_tool": False,
+        "has_non_readonly_command": False,
+        "has_head_mutating_command": False,
+        "reviewer_spawns": {},  # cid -> {"spawn_step": int, "result_step": int}
+        "verdicts": [],  # list of {reply_step, spawn_step, result_step, sender, ...parsed}
+    }
+    read_path = _preferred_transcript_path(transcript_path)
+    if not read_path or not os.path.isfile(read_path):
+        return result
+
+    # Per-PLANNER_RESPONSE 1:1 positional queue: (planner_step, tool_name, payload).
+    # Every tool call in PLANNER_RESPONSE pairs positionally with its GENERIC result step,
+    # so failed/errored calls pop cleanly without desyncing subsequent calls.
+    pending_tools: list[tuple[int, str, Any]] = []
+    reviewer_spawns: dict[str, dict[str, int]] = {}
+    edit_paths: list[str] = []
+    edit_events: list[tuple[int, str]] = []
+    worktree_add_events: list[tuple[int, int, str, str, bool, bool]] = []
+
+    try:
+        with open(read_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    step = json.loads(line)
+                except Exception:
+                    continue
+
+                step_idx = int(step.get("step_index", -1))
+                typ = step.get("type") or ""
+                src = step.get("source") or ""
+
+                if typ == "PLANNER_RESPONSE":
+                    pending_tools = []
+                    if step_idx >= turn_start_step:
+                        result["planner_responses"] += 1
+                    for tc in step.get("tool_calls") or []:
+                        name = str(tc.get("name") or "")
+                        args = tc.get("args") or {}
+                        if step_idx >= turn_start_step and name in ("write_file", "edit_file"):
+                            p = _unquote_arg(args.get("Path") or args.get("path") or "")
+                            abs_p = _resolve_abs(p, cwd) if p else ""
+                            if abs_p and not is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd) and not is_doc_file(abs_p, settings):
+                                pending_tools.append((step_idx, name, abs_p))
+                            else:
+                                pending_tools.append((step_idx, name, None))
+                        elif step_idx >= turn_start_step and name == "run_command":
+                            cmd_line = _unquote_arg(args.get("CommandLine") or args.get("commandLine") or "")
+                            is_ro, could_head = _classify_run_command(cmd_line)
+                            if not is_ro:
+                                result["has_non_readonly_command"] = True
+                            if could_head:
+                                result["has_head_mutating_command"] = True
+                            wt_specs = _parse_worktree_add_specs(cmd_line, cwd)
+                            pending_tools.append(
+                                (step_idx, name, wt_specs if wt_specs else None)
+                            )
+                        elif name == "invoke_subagent":
+                            is_rev = _is_reviewer_invocation(args, settings)
+                            pending_tools.append((step_idx, name, is_rev))
+                        else:
+                            pending_tools.append((step_idx, name, None))
+
+                elif typ == "GENERIC":
+                    content = str(step.get("content") or "")
+                    status = str(step.get("status") or "").upper()
+
+                    if pending_tools:
+                        t_planner_step, t_name, t_payload = pending_tools.pop(0)
+                        if (
+                            t_name in ("write_file", "edit_file")
+                            and t_payload
+                            and status == "DONE"
+                        ):
+                            result["last_code_edit_step"] = max(
+                                result["last_code_edit_step"], t_planner_step
+                            )
+                            result["has_code_edit_tool"] = True
+                            edit_paths.append(t_payload)
+                            edit_events.append((t_planner_step, t_payload))
+                        elif t_name == "run_command" and t_payload:
+                            for spec in t_payload:
+                                worktree_add_events.append(
+                                    (
+                                        t_planner_step,
+                                        step_idx,
+                                        spec["path"],
+                                        spec.get("branch", ""),
+                                        bool(spec.get("has_trailing_cmd")),
+                                        bool(spec.get("is_dynamic")),
+                                    )
+                                )
+                        elif t_name == "invoke_subagent" and t_payload and status == "DONE":
+                            m = SUBAGENT_CREATED_RE.search(content)
+                            if m:
+                                try:
+                                    meta = json.loads(m.group(1))
+                                    cid = str(meta.get("conversationId") or "")
+                                    if cid:
+                                        reviewer_spawns[cid] = {
+                                            "spawn_step": t_planner_step,
+                                            "result_step": step_idx,
+                                        }
+                                except Exception:
+                                    pass
+
+                elif src == "SYSTEM" and typ == "SYSTEM_MESSAGE" and step_idx >= turn_start_step:
+                    content = str(step.get("content") or "")
+                    hm = SUBAGENT_MSG_HEADER_RE.search(content)
+                    if not hm:
+                        continue
+                    sender = hm.group(1)
+                    if sender not in reviewer_spawns:
+                        continue
+                    if "content" in (step.get("truncated_fields") or []):
+                        full_content = _load_full_step_content(transcript_path, step_idx)
+                        if full_content:
+                            content = full_content
+                    parsed = _parse_verdict_from_text(content, settings)
+                    if parsed is not None:
+                        spawn_info = reviewer_spawns[sender]
+                        parsed["reply_step"] = step_idx
+                        parsed["spawn_step"] = spawn_info["spawn_step"]
+                        parsed["result_step"] = spawn_info["result_step"]
+                        parsed["sender"] = sender
+                        result["verdicts"].append(parsed)
+    except Exception:
+        pass
+
+    result["edit_paths"] = edit_paths
+    result["edit_events"] = edit_events
+    result["worktree_add_events"] = worktree_add_events
+    result["reviewer_spawns"] = reviewer_spawns
+    return result
+
+
+def state_file_path(conversation_id: str) -> Path:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    safe_cid = re.sub(r"[^a-zA-Z0-9._-]+", "_", conversation_id or "default")
+    return STATE_DIR / f".adversarial_review_state_{safe_cid}.json"
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt < 4:
+                    time.sleep(0.01 * (attempt + 1))
+                else:
+                    raise
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+
+
+def _has_skip_token(text: str, settings: dict[str, Any]) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    for tok in settings.get("skip_tokens", []):
+        if tok and tok.lower() in low:
+            return True
+    return False
+
+
+def _stamp_new_verdicts(
+    state: dict[str, Any],
+    scan: dict[str, Any],
+    changes: dict[str, Any],
+) -> None:
+    stamped: dict[str, Any] = state.setdefault("stamped_verdicts", {})
+    fp = changes["fingerprint"]
+    for v in scan["verdicts"]:
+        key = str(v["reply_step"])
+        if key not in stamped:
+            stamped[key] = {
+                "reply_step": v["reply_step"],
+                "spawn_step": v["spawn_step"],
+                "result_step": v["result_step"],
+                "sender": v["sender"],
+                "fingerprint": fp,
+            }
+
+
+def _try_seal_pass_verdicts(
+    state: dict[str, Any],
+    scan: dict[str, Any],
+    changes: dict[str, Any],
+    cwd: str,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    git_timeout: float = 4.0,
+) -> bool:
+    """Seal the latest valid PASS verdict in state['pass_seal'] and clear pre-PASS tool_edits.
+
+    Returns True if a new PASS verdict was sealed on this call.
+    """
+    # Never stamp or seal when git verification failed (would stamp a degraded path-keyed fingerprint).
+    if not changes.get("git_ok", True) or any(
+        k == "__git_verification_failed__" or k.endswith("/__git_verification_failed__")
+        for k in (changes.get("code_files") or [])
+    ):
+        return False
+
+    _stamp_new_verdicts(state, scan, changes)
+    if not changes.get("code_files"):
+        return False
+
+    turn_start = int(state.get("turn_start_step", 0))
+    prev_seal = _get_valid_pass_seal(state, scan)
+    prev_reply_step = int(prev_seal["reply_step"]) if prev_seal else -1
+
+    stamped_map: dict[str, Any] = state.get("stamped_verdicts") or {}
+    spawn_fps: dict[str, str] = state.get("spawn_fingerprints") or {}
+    live_fp = changes["fingerprint"]
+
+    last_edit_step = max(int(state.get("last_code_edit_step", -1)), int(scan.get("last_code_edit_step", -1)))
+
+    candidates: list[dict[str, Any]] = []
+    for v in scan.get("verdicts") or []:
+        if not v.get("passed"):
+            continue
+        spawn_step = int(v["spawn_step"])
+        reply_step = int(v["reply_step"])
+        if spawn_step < turn_start or reply_step <= prev_reply_step:
+            continue
+        if prev_reply_step >= 0 and spawn_step <= prev_reply_step:
+            continue
+        if spawn_step <= last_edit_step:
+            continue
+
+        st_entry = stamped_map.get(str(reply_step)) or {}
+        reply_fp = st_entry.get("fingerprint", live_fp)
+        spawn_fp = spawn_fps.get(str(v["result_step"]))
+        if spawn_fp is None:
+            spawn_fp = spawn_fps.get(str(spawn_step))
+        if reply_fp != live_fp:
+            continue
+        if spawn_fp is not None and spawn_fp != live_fp:
+            continue
+        candidates.append(v)
+
+    if not candidates:
+        return False
+
+    candidates.sort(key=lambda v: int(v["reply_step"]))
+    best = candidates[-1]
+
+    known_main_root = str(
+        ((prev_seal or {}).get("main_repo") or {}).get("repo_root")
+        or (state.get("baseline") or {}).get("repo_root")
+        or ""
+    )
+    main_repo = snapshot_git_baseline(cwd, settings, artifact_dir, timeout=git_timeout)
+    if known_main_root and (not main_repo.get("repo_root") or not main_repo.get("git_ok")):
+        # Transient git failure on a known git repo: refuse to persist a hollow seal.
+        return False
+
+    main_root = main_repo.get("repo_root") or ""
+    main_root_cmp = _norm_compare(main_root) if main_root else ""
+    main_repo_key = str(main_repo.get("common_dir") or main_root_cmp)
+
+    reviewed_by_repo: dict[str, dict[str, str]] = {}
+    for rk, rm in ((prev_seal or {}).get("reviewed_rel_hashes_by_repo") or {}).items():
+        if isinstance(rm, dict):
+            reviewed_by_repo[rk] = dict(rm)
+    if not reviewed_by_repo and main_repo_key and isinstance((prev_seal or {}).get("reviewed_rel_hashes"), dict):
+        reviewed_by_repo[main_repo_key] = dict(prev_seal["reviewed_rel_hashes"])
+
+    def _put_reviewed(repo_key: str, rel_path: str, file_hash: str) -> None:
+        if not repo_key:
+            return
+        reviewed_by_repo.setdefault(repo_key, {})[_norm_posix(rel_path)] = file_hash
+
+    # Collect all still-existing worktrees (from previous seal + tracked worktrees + newly touched worktrees)
+    # and freshly re-snapshot EVERY one so Round 2+ re-seals never keep stale snapshots.
+    wt_roots_to_snap: set[str] = set()
+    for wt_k, wt_s in ((prev_seal or {}).get("worktree_seals") or {}).items():
+        cand = str((wt_s or {}).get("repo_root") or wt_k)
+        if cand and os.path.isdir(cand):
+            wt_roots_to_snap.add(_resolve_abs(cand))
+    for wt_k, wt_s in (state.get("tracked_worktrees") or {}).items():
+        cand = str((wt_s or {}).get("repo_root") or wt_k)
+        if cand and os.path.isdir(cand):
+            wt_roots_to_snap.add(_resolve_abs(cand))
+
+    non_git_hashes: dict[str, str] = dict((prev_seal or {}).get("non_git_hashes") or {})
+    repo_cache: dict[str, str] = {}
+    explicit_reviewed: list[tuple[str, str, str]] = []
+
+    for key, file_hash in (changes.get("code_hashes") or {}).items():
+        if (
+            key == "__git_verification_failed__"
+            or key.endswith("/__git_verification_failed__")
+            or key.endswith("/__worktree_removed_before_pass__")
+        ):
+            continue
+        if not os.path.isabs(key):
+            explicit_reviewed.append((main_repo_key, key, file_hash))
+            continue
+        file_repo = _git_root_for_file(key, repo_cache, timeout=git_timeout)
+        if file_repo and main_root_cmp and _norm_compare(file_repo) == main_root_cmp:
+            rel = _norm_posix(os.path.relpath(key, _resolve_abs(main_root)))
+            explicit_reviewed.append((main_repo_key, rel, file_hash))
+            continue
+        if file_repo:
+            wt_root_abs = _resolve_abs(file_repo)
+            wt_roots_to_snap.add(wt_root_abs)
+            wt_common = git_common_dir(wt_root_abs, timeout=git_timeout) or _norm_compare(wt_root_abs)
+            rel = _norm_posix(os.path.relpath(key, wt_root_abs))
+            explicit_reviewed.append((wt_common, rel, file_hash))
+        else:
+            non_git_hashes[key] = file_hash
+
+    worktree_seals: dict[str, dict[str, Any]] = {}
+    for wt_root_abs in sorted(wt_roots_to_snap):
+        if main_root_cmp and _norm_compare(wt_root_abs) == main_root_cmp:
+            continue
+        wt_snap = snapshot_git_baseline(wt_root_abs, settings, artifact_dir, timeout=git_timeout)
+        if not wt_snap.get("repo_root") or not wt_snap.get("git_ok"):
+            return False
+        wt_branch = _git_current_branch(wt_root_abs, timeout=git_timeout)
+        wt_snap["branch"] = wt_branch
+        brc = git_ref_reflog_count(wt_root_abs, f"refs/heads/{wt_branch}", timeout=git_timeout) if wt_branch else -1
+        wt_snap["branch_reflog_count"] = brc
+        bp = _reflog_prefix_digest(wt_root_abs, f"refs/heads/{wt_branch}", brc, timeout=git_timeout) if (wt_branch and brc > 0) else ""
+        wt_snap["branch_reflog_prefix_sha"] = "" if bp == "__ERROR__" else bp
+        worktree_seals[wt_root_abs] = wt_snap
+
+    # Populate reviewed_by_repo strictly from explicitly reviewed code files (never blindly
+    # dumping untouched pre-existing dirty files from main_repo or tracked worktrees; MEDIUM-3).
+    for repo_key, rel_path, file_hash in explicit_reviewed:
+        _put_reviewed(repo_key, rel_path, file_hash)
+
+    state["pass_seal"] = {
+        "reply_step": int(best["reply_step"]),
+        "spawn_step": int(best["spawn_step"]),
+        "result_step": int(best["result_step"]),
+        "sender": str(best["sender"]),
+        "fingerprint": live_fp,
+        "main_repo": main_repo,
+        "worktree_seals": worktree_seals,
+        "reviewed_rel_hashes_by_repo": reviewed_by_repo,
+        "non_git_hashes": non_git_hashes,
+    }
+    # Clear pre-PASS tool_edits and tracked worktrees so deleted worktree paths are not
+    # re-hashed forever; only post-PASS edits/worktrees will repopulate them.
+    state["tool_edits"] = {}
+    state["tracked_worktrees"] = {}
+    state["pending_worktree_code"] = {}
+    state["pending_sealed_worktree_code"] = {}
+    state["superseded_worktree_code"] = {}
+    state["cleanly_removed_worktrees"] = {}
+    state["worktree_retired_watermarks"] = {}
+    state["dynamic_fallback_resolved_steps"] = []
+    state["gate_blocks"] = 0
+    return True
+
+
+def _init_turn_state(
+    cid: str,
+    cwd: str,
+    user_step: int,
+    settings: dict[str, Any],
+    artifact_dir: str,
+    git_timeout: float = 4.0,
+) -> dict[str, Any]:
+    base = snapshot_git_baseline(cwd, settings, artifact_dir, timeout=git_timeout)
+    base_root = str(base.get("repo_root") or "")
+    if base_root:
+        base["pre_existing_worktrees"] = sorted(
+            {_norm_compare(wt_p) for wt_p, _br in _list_git_worktree_entries(base_root, timeout=git_timeout) if wt_p}
+        )
+    else:
+        base["pre_existing_worktrees"] = []
+    return {
+        "conversation_id": cid,
+        "last_user_step_index": user_step,
+        "turn_start_step": max(0, user_step),
+        "baseline": base,
+        "tool_edits": {},
+        "tracked_worktrees": {},
+        "pending_worktree_code": {},
+        "pending_sealed_worktree_code": {},
+        "superseded_worktree_code": {},
+        "cleanly_removed_worktrees": {},
+        "worktree_retired_watermarks": {},
+        "dynamic_fallback_resolved_steps": [],
+        "last_code_edit_step": -1,
+        "spawn_fingerprints": {},
+        "stamped_verdicts": {},
+        "pass_seal": None,
+        "gate_blocks": 0,
+    }
+
+
+def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    event = str(ev.get("hookEventName") or "")
+    if settings is None:
+        settings = load_settings()
+    if not settings.get("enabled", True):
+        return {"decision": "allow"} if event == "PreToolUse" else {}
+
+    cid = str(ev.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "")
+    cwd = str(ev.get("cwd") or "")
+    transcript_path = str(ev.get("transcriptPath") or "")
+    artifact_dir = str(ev.get("artifactDirectoryPath") or "")
+    last_user_input = str(ev.get("lastUserInput") or "")
+
+    is_subagent, is_reviewer = detect_agent_identity(transcript_path)
+
+    # PreToolUse:
+    # 1. Enforce strict read-only boundary inside the adversarial reviewer subagent.
+    # 2. Prevent any agent from tampering with the gate's state files.
+    # IMPORTANT: Antigravity PreToolUse hooks MUST emit explicit {"decision": "allow"}
+    # when permitting a tool call; returning {} is treated as a denial.
+    if event == "PreToolUse":
+        tool_call = ev.get("toolCall") or {}
+        tool_name = str(tool_call.get("name") or "")
+        args = tool_call.get("args") or {}
+        if tool_name in ("write_file", "edit_file"):
+            if is_reviewer and settings.get("block_reviewer_writes", True):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "Adversarial reviewer subagent is strictly read-only and may not "
+                        "modify files. Report findings in your verdict instead."
+                    ),
+                }
+            target_path = _unquote_arg(args.get("Path") or args.get("path") or "")
+            if target_path and _is_gate_state_path(target_path, cwd):
+                return {
+                    "decision": "deny",
+                    "reason": "Modifying adversarial-review gate state files is not permitted.",
+                }
+        return {"decision": "allow"}
+
+    # Subagents never enter the top-level review gate (prevents recursion).
+    if is_subagent:
+        return {}
+
+    st_path = state_file_path(cid)
+    state = load_state(st_path)
+
+    if event == "PreInvocation":
+        latest_user_step, _latest_user_text = find_latest_user_turn(transcript_path)
+        prev_user_step = int(state.get("last_user_step_index", -1))
+
+        # Starting subagent before step 1 ([Message]) is flushed to transcript.jsonl has
+        # neither a USER_INPUT step nor lastUserInput. Skip baseline/state creation cleanly.
+        if "baseline" not in state and latest_user_step < 0 and not last_user_input.strip():
+            return {}
+
+        # ONLY initialize/reset turn state on first invocation OR when a genuinely new
+        # USER_EXPLICIT turn starts — NEVER on subagent/task wakeups or Stop continuations
+        # (Antigravity emits invocationNum == 0 on those wakeups!).
+        if "baseline" not in state:
+            state = _init_turn_state(cid, cwd, latest_user_step, settings, artifact_dir, git_timeout=4.0)
+            save_state(st_path, state)
+            return {}
+        if prev_user_step < 0 and latest_user_step == 0:
+            # First turn's USER_INPUT (step 0) flushed after initial PreInvocation;
+            # latch without wiping baseline/edits (even when wakeup has invocationNum == 0).
+            state["last_user_step_index"] = 0
+        elif latest_user_step >= 0 and latest_user_step > prev_user_step:
+            state = _init_turn_state(cid, cwd, latest_user_step, settings, artifact_dir, git_timeout=4.0)
+            save_state(st_path, state)
+            return {}
+
+        # Mid-turn / wakeup invocation: stamp any newly arrived verified reviewer verdicts
+        # with the live code fingerprint (and seal valid PASS verdicts while worktrees exist).
+        turn_start = int(state.get("turn_start_step", 0))
+        scan = scan_transcript_reviews(transcript_path, turn_start, settings, artifact_dir, cwd=cwd)
+        if scan["last_code_edit_step"] > int(state.get("last_code_edit_step", -1)):
+            state["last_code_edit_step"] = scan["last_code_edit_step"]
+        if scan["verdicts"]:
+            changes = compute_active_code_changes(
+                cwd, state, scan, settings, artifact_dir, git_timeout=4.0
+            )
+            _try_seal_pass_verdicts(state, scan, changes, cwd, settings, artifact_dir, git_timeout=4.0)
+        save_state(st_path, state)
+        return {}
+
+    if event == "PostToolUse":
+        tool_call = ev.get("toolCall") or {}
+        tool_name = str(tool_call.get("name") or "")
+        args = tool_call.get("args") or {}
+        step_idx = int(ev.get("stepIdx", -1))
+
+        # Ignore failed non-shell tool calls (e.g. edit_file target not found, denied call).
+        # Never ignore errored run_command calls because shell commands mutate disk/git before exiting non-zero.
+        if ev.get("error") and tool_name != "run_command":
+            return {}
+
+        if "baseline" not in state:
+            latest_user_step, _ = find_latest_user_turn(transcript_path)
+            state = _init_turn_state(cid, cwd, latest_user_step, settings, artifact_dir, git_timeout=4.0)
+
+        if tool_name in ("write_file", "edit_file"):
+            p = _unquote_arg(args.get("Path") or args.get("path") or "")
+            if p:
+                abs_p = _resolve_abs(p, cwd)
+                if not is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd) and not is_doc_file(abs_p, settings):
+                    state["last_code_edit_step"] = max(int(state.get("last_code_edit_step", -1)), step_idx)
+                    edits = state.setdefault("tool_edits", {})
+                    edits[abs_p] = file_sha256(Path(abs_p))
+                    file_repo = _git_root_for_file(abs_p, {}, timeout=4.0)
+                    if file_repo:
+                        active_seal = state.get("pass_seal") if isinstance(state.get("pass_seal"), dict) else None
+                        _register_tracked_worktree(
+                            state,
+                            file_repo,
+                            settings,
+                            artifact_dir,
+                            from_add=False,
+                            exclude_abs_file=abs_p,
+                            active_seal=active_seal,
+                            event_step=step_idx,
+                            timeout=4.0,
+                        )
+                        wt_root_abs = _resolve_abs(file_repo)
+                        if wt_root_abs in (state.get("tracked_worktrees") or {}):
+                            state.setdefault("pending_worktree_code", {}).setdefault(_norm_compare(wt_root_abs), {})[
+                                _norm_posix(abs_p)
+                            ] = edits[abs_p]
+                    save_state(st_path, state)
+        elif tool_name == "run_command":
+            cmd_line = _unquote_arg(args.get("CommandLine") or args.get("commandLine") or "")
+            active_seal = state.get("pass_seal") if isinstance(state.get("pass_seal"), dict) else None
+            has_wt_kw = "worktree" in cmd_line.lower()
+            has_tracked = bool(state.get("tracked_worktrees"))
+            has_sealed_wt = bool((active_seal or {}).get("worktree_seals"))
+            if not has_wt_kw and not has_tracked and not has_sealed_wt:
+                return {}
+            is_ro, _ = _classify_run_command(cmd_line)
+            registered_any = False
+            if has_wt_kw:
+                pre_existing_wt_cmps = {_norm_compare(k) for k in (state.get("tracked_worktrees") or {}).keys()}
+                pre_existing_wt_cmps |= {
+                    _norm_compare(str((v or {}).get("repo_root") or k))
+                    for k, v in ((active_seal or {}).get("worktree_seals") or {}).items()
+                }
+                pre_existing_wt_cmps |= {
+                    str(p) for p in ((state.get("baseline") or {}).get("pre_existing_worktrees") or []) if p
+                }
+                registered_cmps: set[str] = set()
+                parsed_specs = _parse_worktree_add_specs(cmd_line, cwd)
+                static_specs = [s for s in parsed_specs if not s.get("is_dynamic")]
+                dynamic_specs = [s for s in parsed_specs if s.get("is_dynamic")]
+                all_static_registered = bool(static_specs) and not dynamic_specs
+                for spec in static_specs:
+                    reg_ok = _register_tracked_worktree(
+                        state,
+                        spec["path"],
+                        settings,
+                        artifact_dir,
+                        from_add=True,
+                        branch_hint=spec.get("branch", ""),
+                        has_trailing_cmd=bool(spec.get("has_trailing_cmd")),
+                        active_seal=active_seal,
+                        event_step=step_idx,
+                        live_add=True,
+                        timeout=4.0,
+                    )
+                    if reg_ok:
+                        registered_any = True
+                        registered_cmps.add(_norm_compare(_resolve_abs(spec["path"])))
+                    else:
+                        all_static_registered = False
+
+                # Defense-in-depth fallback (R12/R13/R14): run whenever `worktree ... add` has any
+                # unresolved/dynamic spec OR when `cmd_line` contains unparsed `worktree ... add`
+                # invocations (even alongside a decoy static `git worktree add`; R14 HIGH-1).
+                fallback_specs = dynamic_specs + [
+                    s for s in static_specs if _norm_compare(_resolve_abs(s["path"])) not in registered_cmps
+                ]
+                has_removal_in_cmd = bool(_WORKTREE_REMOVAL_KW_RE.search(cmd_line))
+                raw_wt_add_count = len(
+                    re.findall(r"\bworktree\b.{0,40}?\badd\b", cmd_line, re.IGNORECASE | re.DOTALL)
+                )
+                unparsed_wt_add_count = max(0, raw_wt_add_count - len(parsed_specs))
+                matched_dynamic_count = 0
+                matched_dynamic_exact_branch_count = 0
+                main_root_fb = str((state.get("baseline") or {}).get("repo_root") or "")
+                main_cmp_fb = _norm_compare(main_root_fb) if main_root_fb else ""
+                if fallback_specs and raw_wt_add_count > 0:
+                    for wt_p, wt_br in _list_git_worktree_entries(main_root_fb, timeout=4.0):
+                        wt_cmp_fb = _norm_compare(wt_p)
+                        if not wt_cmp_fb or wt_cmp_fb == main_cmp_fb:
+                            continue
+                        if wt_cmp_fb in registered_cmps or wt_cmp_fb in pre_existing_wt_cmps:
+                            continue
+                        if _fallback_matches_worktree_spec(fallback_specs, wt_p, wt_br):
+                            if _register_tracked_worktree(
+                                state,
+                                wt_p,
+                                settings,
+                                artifact_dir,
+                                from_add=True,
+                                branch_hint=wt_br,
+                                has_trailing_cmd=False,
+                                active_seal=active_seal,
+                                event_step=step_idx,
+                                live_add=True,
+                                timeout=4.0,
+                            ):
+                                registered_any = True
+                                registered_cmps.add(wt_cmp_fb)
+                                if dynamic_specs and _fallback_matches_worktree_spec(dynamic_specs, wt_p, wt_br):
+                                    matched_dynamic_count += 1
+                                    if wt_br and any(
+                                        s.get("branch")
+                                        and not _is_dynamic_token(str(s.get("branch") or ""))
+                                        and str(s.get("branch") or "").lower() == wt_br.lower()
+                                        for s in dynamic_specs
+                                    ):
+                                        matched_dynamic_exact_branch_count += 1
+                if (
+                    unparsed_wt_add_count > 0
+                    and not is_ro
+                    and re.search(r"\bgit\b.*\bworktree\b.*\badd\b", cmd_line, re.IGNORECASE | re.DOTALL)
+                ):
+                    # Exotic wrapper fallback (e.g. `python -c "subprocess.run(['git','worktree','add',...])"`),
+                    # running even if a decoy static `git worktree add` parsed cleanly (R14 HIGH-1).
+                    cmd_low = cmd_line.lower()
+                    new_entries = [
+                        (wt_p, wt_br)
+                        for wt_p, wt_br in _list_git_worktree_entries(main_root_fb, timeout=4.0)
+                        if _norm_compare(wt_p)
+                        and _norm_compare(wt_p) != main_cmp_fb
+                        and _norm_compare(wt_p) not in registered_cmps
+                        and _norm_compare(wt_p) not in pre_existing_wt_cmps
+                    ]
+                    named_entries = [
+                        (wt_p, wt_br)
+                        for wt_p, wt_br in new_entries
+                        if (os.path.basename(wt_p).lower() and os.path.basename(wt_p).lower() in cmd_low)
+                        or (wt_br and wt_br.lower() in cmd_low)
+                    ]
+                    # When removal/prune keywords are present, never let an unnamed concurrent peer
+                    # worktree get adopted or mask a created-and-removed exotic worktree (R14 HIGH-1 PoC-1F).
+                    entries_to_register = named_entries if has_removal_in_cmd else (named_entries or new_entries)
+                    exotic_matched_count = 0
+                    for wt_p, wt_br in entries_to_register:
+                        if _register_tracked_worktree(
+                            state,
+                            wt_p,
+                            settings,
+                            artifact_dir,
+                            from_add=True,
+                            branch_hint=wt_br,
+                            has_trailing_cmd=False,
+                            active_seal=active_seal,
+                            event_step=step_idx,
+                            live_add=True,
+                            timeout=4.0,
+                        ):
+                            registered_any = True
+                            exotic_matched_count += 1
+                            registered_cmps.add(_norm_compare(wt_p))
+                    if has_removal_in_cmd and exotic_matched_count < unparsed_wt_add_count and main_root_fb:
+                        unparsed_path = os.path.join(main_root_fb, "__unparsed_worktree_add__")
+                        if _register_tracked_worktree(
+                            state,
+                            unparsed_path,
+                            settings,
+                            artifact_dir,
+                            from_add=True,
+                            branch_hint="",
+                            has_trailing_cmd=True,
+                            active_seal=active_seal,
+                            event_step=step_idx,
+                            live_add=True,
+                            timeout=4.0,
+                        ):
+                            registered_any = True
+                # If every dynamic spec matched a real worktree on disk AND no trailing removal could have
+                # masked a deleted dynamic worktree via a concurrent peer in the same parent dir (R13 MEDIUM-3),
+                # mark this step resolved; otherwise fail closed!
+                if dynamic_specs:
+                    has_dyn_trailing_removal = has_removal_in_cmd and any(
+                        s.get("has_trailing_seg") for s in dynamic_specs
+                    )
+                    dyn_fully_resolved = (
+                        matched_dynamic_count >= len(dynamic_specs)
+                        and (not has_dyn_trailing_removal or matched_dynamic_exact_branch_count >= len(dynamic_specs))
+                    )
+                    if dyn_fully_resolved:
+                        dyn_steps = state.setdefault("dynamic_fallback_resolved_steps", [])
+                        if step_idx >= 0 and step_idx not in dyn_steps:
+                            dyn_steps.append(step_idx)
+                    else:
+                        for spec in dynamic_specs:
+                            if _register_tracked_worktree(
+                                state,
+                                spec["path"],
+                                settings,
+                                artifact_dir,
+                                from_add=True,
+                                branch_hint=spec.get("branch", ""),
+                                has_trailing_cmd=True,
+                                active_seal=active_seal,
+                                event_step=step_idx,
+                                live_add=True,
+                                timeout=4.0,
+                            ):
+                                registered_any = True
+            dirty_state = registered_any
+            if state.get("tracked_worktrees") and (not is_ro or registered_any):
+                _refresh_pending_worktree_code(
+                    state, settings, artifact_dir, active_seal=active_seal, cmd_line=cmd_line, step_idx=step_idx, timeout=4.0
+                )
+                dirty_state = True
+            if has_sealed_wt and (not is_ro or has_wt_kw):
+                _refresh_pending_sealed_worktree_code(
+                    state, active_seal, settings, artifact_dir, cmd_line=cmd_line, step_idx=step_idx, timeout=4.0
+                )
+                dirty_state = True
+            if dirty_state:
+                save_state(st_path, state)
+        elif tool_name == "invoke_subagent" and _is_reviewer_invocation(args, settings):
+            turn_start = int(state.get("turn_start_step", 0))
+            scan = scan_transcript_reviews(transcript_path, turn_start, settings, artifact_dir, cwd=cwd)
+            changes = compute_active_code_changes(
+                cwd, state, scan, settings, artifact_dir, git_timeout=4.0
+            )
+            spawn_fps = state.setdefault("spawn_fingerprints", {})
+            spawn_fps[str(step_idx)] = changes["fingerprint"]
+            save_state(st_path, state)
+        return {}
+
+    if event == "Stop":
+        reason = str(ev.get("terminationReason") or "")
+        if reason != "NO_TOOL_CALL":
+            return {}
+        if not ev.get("fullyIdle", True):
+            # Parent is pausing to wait for background subagents/tasks (including the reviewer!).
+            return {}
+
+        latest_user_step, latest_user_text = find_latest_user_turn(transcript_path)
+        if _has_skip_token(last_user_input, settings) or _has_skip_token(latest_user_text, settings):
+            return {}
+
+        if "baseline" not in state:
+            state = _init_turn_state(cid, cwd, latest_user_step, settings, artifact_dir, git_timeout=8.0)
+
+        turn_start = int(state.get("turn_start_step", 0))
+        scan = scan_transcript_reviews(transcript_path, turn_start, settings, artifact_dir, cwd=cwd)
+        changes = compute_active_code_changes(
+            cwd, state, scan, settings, artifact_dir, git_timeout=8.0
+        )
+        code_files = changes["code_files"]
+        fingerprint = changes["fingerprint"]
+
+        if not code_files:
+            # Pure Q&A, docs-only edits, or sealed PASS with zero unreviewed post-PASS edits.
+            return {}
+
+        last_edit_step = max(int(state.get("last_code_edit_step", -1)), scan["last_code_edit_step"])
+        state["last_code_edit_step"] = last_edit_step
+
+        if _try_seal_pass_verdicts(state, scan, changes, cwd, settings, artifact_dir, git_timeout=8.0):
+            save_state(st_path, state)
+            return {}
+
+        # Build verified verdicts strictly from live transcript scan (never trusting
+        # unverified state-file entries) combined with stamped & spawn fingerprints.
+        stamped_map: dict[str, Any] = state.get("stamped_verdicts") or {}
+        spawn_fps: dict[str, str] = state.get("spawn_fingerprints") or {}
+
+        verified_turn_verdicts: list[dict[str, Any]] = []
+        for v in scan["verdicts"]:
+            if int(v["spawn_step"]) < turn_start:
+                continue
+            key = str(v["reply_step"])
+            st_entry = stamped_map.get(key) or {}
+            reply_fp = st_entry.get("fingerprint", fingerprint)
+            spawn_fp = spawn_fps.get(str(v["result_step"]))
+            if spawn_fp is None:
+                spawn_fp = spawn_fps.get(str(v["spawn_step"]))
+            merged_v = dict(v)
+            merged_v["reply_fingerprint"] = reply_fp
+            merged_v["spawn_fingerprint"] = spawn_fp
+            verified_turn_verdicts.append(merged_v)
+
+        # A verdict matches current code ONLY if:
+        # 1. Reviewer was spawned in this turn AFTER the last code edit step (and after any prior PASS seal)
+        # 2. Live fingerprint equals reply-time stamped fingerprint (no post-reply run_command edits)
+        # 3. If spawn-time fingerprint was captured, it also equals live fingerprint (no spawn-to-reply run_command edits)
+        active_seal = _get_valid_pass_seal(state, scan)
+        min_spawn_step = int(active_seal["reply_step"]) if active_seal else -1
+        matching_verdicts = [
+            v
+            for v in verified_turn_verdicts
+            if int(v["spawn_step"]) > last_edit_step
+            and int(v["spawn_step"]) > min_spawn_step
+            and v["reply_fingerprint"] == fingerprint
+            and (v["spawn_fingerprint"] is None or v["spawn_fingerprint"] == fingerprint)
+        ]
+        matching_verdicts.sort(key=lambda v: int(v["reply_step"]))
+        latest_match = matching_verdicts[-1] if matching_verdicts else None
+
+        max_rounds = max(1, int(settings.get("max_rounds", 4)))
+        cycle_verdicts = [v for v in verified_turn_verdicts if int(v["spawn_step"]) > min_spawn_step]
+        completed_rounds = len({v["sender"] for v in cycle_verdicts})
+        blocks = int(state.get("gate_blocks", 0))
+
+        # Honor max_rounds across BOTH proactive reviewer rounds AND Stop-hook blocks (per review cycle).
+        if completed_rounds >= max_rounds or blocks >= max_rounds:
+            save_state(st_path, state)
+            return {}
+
+        state["gate_blocks"] = blocks + 1
+        save_state(st_path, state)
+
+        all_verdicts = sorted(cycle_verdicts, key=lambda v: int(v["reply_step"]))
+        latest_any = all_verdicts[-1] if all_verdicts else None
+
+        if latest_match and not latest_match["passed"]:
+            cause = (
+                f"Latest hostile review FAILED on current code ({fingerprint}): "
+                f"HIGH={latest_match['high']}, MEDIUM={latest_match['medium']}, "
+                f"PLAN_GAPS={latest_match['plan_gaps']}, LOW={latest_match['low']}. "
+                "Fix all HIGH, MEDIUM, and plan-gap findings (plus concrete low-risk LOWs on round 1), "
+                "then run a fresh adversarial-reviewer subagent round."
+            )
+        elif latest_any:
+            prev_fp = latest_any.get("spawn_fingerprint") or latest_any.get("reply_fingerprint") or "none"
+            cause = (
+                f"Code changed AFTER the previous review was launched/completed "
+                f"(current fingerprint {fingerprint}, previous reviewed fingerprint {prev_fp}). "
+                "You MUST stage a fresh adversarial-reviewer subagent round on the updated code."
+            )
+        else:
+            cause = (
+                f"No verified hostile adversarial-reviewer subagent verdict found for current code ({fingerprint})."
+            )
+
+        shown_files = ", ".join(code_files[:12])
+        if len(code_files) > 12:
+            shown_files += f", ... (+{len(code_files) - 12} more)"
+
+        next_round = max(completed_rounds + 1, blocks + 1)
+        reviewer_model = settings.get("reviewer_model", "inherit")
+        final_note = (
+            " This is the FINAL allowed round before escalation; if blockers remain after this round, report them clearly to the user."
+            if next_round >= max_rounds
+            else ""
+        )
+
+        block_reason = (
+            f"[ADVERSARIAL REVIEW GATE — STOP BLOCKED (round {next_round}/{max_rounds}; "
+            f"completed reviewer rounds: {completed_rounds}, gate checks: {blocks + 1})]\n"
+            f"Reason: {cause}\n"
+            f"Changed code files ({len(code_files)}): {shown_files}\n"
+            f"Docs excluded from gate: {len(changes['doc_files'])}\n\n"
+            "Required action:\n"
+            "1. Read the `adversarial-review` skill if you have not already.\n"
+            "2. Ensure `adversarial-reviewer` subagent is defined (`define_subagent` with `Name: \"adversarial-reviewer\"`, `EnableWriteTools: true`) "
+            f"and invoke a FRESH instance via `invoke_subagent` (`Model: \"{reviewer_model}\"`).\n"
+            "3. Include `[ADVERSARIAL_REVIEW_TASK]` in the prompt, along with the plan/spec source(s) (plan artifact path, user requirements, or spec file) and changed files / diff instructions.\n"
+            "4. Wait for the subagent's reply containing its ```adversarial-review-verdict``` JSON block. Fix all HIGH, MEDIUM, and plan_gaps (plus sensible Round-1 LOWs) and re-run until HIGH == 0, MEDIUM == 0, and plan_gaps == 0."
+            f"{final_note}"
+        )
+        return {
+            "decision": "continue",
+            "reason": block_reason,
+        }
+
+    return {}
+
+
+def main() -> int:
+    raw = ""
+    ev: dict[str, Any] = {}
+    try:
+        raw = sys.stdin.read()
+        ev = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        fallback = {"decision": "allow"} if "PreToolUse" in raw else {}
+        print(json.dumps(fallback, ensure_ascii=False))
+        return 0
+
+    event = str(ev.get("hookEventName") or "") if isinstance(ev, dict) else ""
+    try:
+        out = handle_event(ev)
+        if not isinstance(out, dict):
+            out = {"decision": "allow"} if event == "PreToolUse" else {}
+        print(json.dumps(out, ensure_ascii=False))
+    except Exception:
+        # Fail open per Antigravity user-hook contract (explicit allow for PreToolUse).
+        fallback = {"decision": "allow"} if event == "PreToolUse" else {}
+        print(json.dumps(fallback, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    sys.exit(main())

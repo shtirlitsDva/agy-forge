@@ -1,0 +1,62 @@
+{
+  "enabled": true,
+  "max_rounds": 4,
+  "doc_extensions": [
+    ".md",
+    ".mdx",
+    ".markdown",
+    ".txt",
+    ".rst",
+    ".adoc",
+    ".pdf",
+    ".docx",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".svg",
+    ".webp",
+    ".ico"
+  ],
+  "doc_basenames": [
+    "readme",
+    "license",
+    "licence",
+    "changelog",
+    "authors",
+    "notice",
+    "copying"
+  ],
+  "code_file_patterns": [
+    "cmakelists.txt",
+    "requirements*.txt",
+    "constraints*.txt",
+    "pip*.txt"
+  ],
+  "ignore_path_prefixes": [
+    ".git/",
+    ".venv/",
+    "venv/",
+    "node_modules/",
+    "__pycache__/",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/"
+  ],
+  "skip_tokens": [
+    "#noreview",
+    "[skip-review]"
+  ],
+  "reviewer_role_keywords": [
+    "adversarial",
+    "hostile",
+    "code reviewer",
+    "review auditor"
+  ],
+  "reviewer_type_names": [
+    "adversarial-reviewer"
+  ],
+  "reviewer_model": "inherit",
+  "fail_on_plan_gaps": true,
+  "block_reviewer_writes": true
+}

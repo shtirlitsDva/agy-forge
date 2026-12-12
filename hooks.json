@@ -1,0 +1,42 @@
+{
+  "adversarial-review": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python hooks/review_gate.py",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/review_gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|invoke_subagent|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python hooks/review_gate.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python hooks/review_gate.py",
+        "timeout": 15
+      }
+    ]
+  }
+}
