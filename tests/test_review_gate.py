@@ -6264,6 +6264,221 @@ class ReviewGateTests(unittest.TestCase):
         (main_repo / ".agy-forge.json").unlink()
         _git(main_repo, "worktree", "remove", "--force", str(wt_z))
 
+    def test_v2_pr2_r1_fixes_failed_gh_multiround_unrelated_nongit_cwd_resumed_draft_and_tamper(self) -> None:
+        # LOW-1: PowerShell variable capture `$url = gh issue create ...` & `$pr = gh pr create --draft ...`
+        ps_issue = review_gate._extract_gh_command_info('$url = gh issue create --title "feat: X" --body "hi"')
+        self.assertIsNotNone(ps_issue)
+        self.assertIn("issue:create", ps_issue["actions"])
+        ps_pr = review_gate._extract_gh_command_info('$pr = gh pr create --draft --title "feat: X" --body "Closes #1"')
+        self.assertIsNotNone(ps_pr)
+        self.assertIn("pr:create", ps_pr["actions"])
+        self.assertTrue(ps_pr["pr_draft"])
+
+        # MEDIUM-5: bare "agy-forge" mention MUST NOT authorize `.agy-forge.json` edits; subagents MUST be denied!
+        self.assertFalse(review_gate._user_authorized_config_edit("agy-forge blocked you, please fix the bug", ""))
+        self.assertTrue(review_gate._user_authorized_config_edit("Run agy-forge-setup", ""))
+        self.assertTrue(review_gate._user_authorized_config_edit("Please configure agy-forge settings", ""))
+
+        _origin, main_repo, _peer = self._setup_dev_origin_and_peer()
+        self.repo = main_repo
+        _git(main_repo, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+
+        sub_t = self.root / "sub_nonrev_transcript.jsonl"
+        _write_jsonl(
+            sub_t,
+            [
+                {
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": "[Message] timestamp=2026-12-12T00:00:00Z sender=parent priority=HIGH content=Helper task",
+                }
+            ],
+        )
+        sub_deny = review_gate.handle_event(
+            self._ev(
+                "PreToolUse",
+                transcriptPath=str(sub_t),
+                lastUserInput="Run agy-forge-setup",
+                toolCall={"name": "write_file", "args": {"Path": str(main_repo / ".agy-forge.json")}},
+            ),
+            self.settings,
+        )
+        self.assertEqual(sub_deny.get("decision"), "deny")
+
+        # LOW-3: explicit empty `protected_branches: []` allows editing `dev` when `base_branch` is `"auto"`
+        (main_repo / ".agy-forge.json").write_text(
+            json.dumps({"workflow": {"protected_branches": [], "base_branch": "auto"}}), encoding="utf-8"
+        )
+        allow_empty_pb = review_gate.handle_event(
+            self._ev("PreToolUse", toolCall={"name": "edit_file", "args": {"Path": str(main_repo / "src" / "UI" / "App.cs")}}),
+            self.settings,
+        )
+        self.assertEqual(allow_empty_pb, {"decision": "allow"})
+        (main_repo / ".agy-forge.json").unlink()
+
+        # HIGH-1 + MEDIUM-1 + MEDIUM-2 + MEDIUM-3 + MEDIUM-4:
+        # Start in a NON-GIT parent directory (`cwd = self.root`), edit inside a worktree of `main_repo`,
+        # run Round 1 FAIL with 1 `unrelated_issue` -> Round 2 PASS with `unrelated_issues: []`:
+        # 1. Failed `gh` commands (`Command exited with code 1.`) MUST NOT satisfy Issue / Draft->Ready / unrelated_issues.
+        # 2. `gh issue create --label agy-discovered` MUST NOT satisfy the main feature Issue requirement.
+        # 3. Round 1's `unrelated_issue` MUST survive into Round 2's `pass_seal`.
+        # 4. Non-git parent `cwd` MUST still infer `main_repo`, enforce GH gates, and honor `.agy-forge.json`.
+        # 5. Resumed Draft PR from `live_pr` (`isDraft: True`) MUST still be blocked by Draft->Ready gate, and `_query_gh_pr_for_branch` MUST pass `-R acme/demo`.
+        self.cid = "conv-v2-pr2-r1"
+        wt_r1 = main_repo.parent / "wt_v2_pr2_r1"
+        _git(main_repo, "worktree", "add", "-b", "feat/issue-55-r1", str(wt_r1), "dev")
+
+        # Start turn with non-git parent cwd (`self.root`)
+        _write_jsonl(self.transcript, [_main_user_step(0, "Implement #55 from parent dir")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(self.root), invocationNum=0, initialNumSteps=1, lastUserInput="Implement #55 from parent dir"),
+            self.settings,
+        )
+        f_r1 = wt_r1 / "src" / "UI" / "Pr2R1.cs"
+        f_r1.write_text("class Pr2R1 { int x = 1; }\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", cwd=str(self.root), stepIdx=2, toolCall={"name": "write_file", "args": {"Path": json.dumps(str(f_r1))}}),
+            self.settings,
+        )
+        # Round 1 FAIL with 1 unrelated_issue, then fix, then Round 2 PASS with `unrelated_issues: []`,
+        # plus FAILED `gh issue view 55`, FAILED `gh pr ready 77`, FAILED `gh issue list --label agy-discovered`,
+        # and an `agy-discovered` issue create (which MUST NOT satisfy the main feature Issue!).
+        f_r1.write_text("class Pr2R1 { int x = 2; }\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", cwd=str(self.root), stepIdx=7, toolCall={"name": "edit_file", "args": {"Path": json.dumps(str(f_r1))}}),
+            self.settings,
+        )
+        steps_r1 = [
+            _main_user_step(0, "Implement #55 from parent dir"),
+            _planner_edit_step(1, "write_file", str(f_r1)),
+            _generic_step(2, "ok"),
+            _planner_invoke_step(3, "adversarial-reviewer", "Adversarial Reviewer (Round 1)", f"{review_gate.REVIEWER_SENTINEL}\nR1"),
+            _subagent_created_step(4, "rev-pr2-r1"),
+            _subagent_reply_step(
+                5,
+                "rev-pr2-r1",
+                {
+                    "round": 1,
+                    "plan_gaps": 0,
+                    "counts": {"high": 1, "medium": 0, "low": 0},
+                    "unrelated_issues": [
+                        {"title": "Old dead lock in Cache.cs", "severity": "MEDIUM", "location": "src/Cache.cs:10", "details": "Unused lock."}
+                    ],
+                    "verdict": "FAIL",
+                },
+            ),
+            _planner_edit_step(6, "edit_file", str(f_r1)),
+            _generic_step(7, "ok"),
+            _planner_invoke_step(8, "adversarial-reviewer", "Adversarial Reviewer (Round 2)", f"{review_gate.REVIEWER_SENTINEL}\nR2"),
+            _subagent_created_step(9, "rev-pr2-r2"),
+            _subagent_reply_step(
+                10,
+                "rev-pr2-r2",
+                {"round": 2, "plan_gaps": 0, "counts": {"high": 0, "medium": 0, "low": 0}, "unrelated_issues": [], "verdict": "PASS"},
+            ),
+            # Failed gh commands (Command exited with code 1.) -> MUST ALL be ignored!
+            {"step_index": 11, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("gh issue view 55")}}]},
+            _generic_step(12, "Duration: 1s\nCommand exited with code 1.\ngh: auth failed"),
+            {"step_index": 13, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("gh pr ready 77")}}]},
+            _generic_step(14, "Command exited with code 1.\nnot found"),
+            {"step_index": 15, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("gh issue list --state open --label agy-discovered")}}]},
+            _generic_step(16, "Command exited with code 1.\nnetwork error"),
+            # Filing an `agy-discovered` issue MUST NOT satisfy the missing feature Issue!
+            {"step_index": 17, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps('gh issue create --label agy-discovered --title "Old dead lock"')}}]},
+            _generic_step(18, "https://github.com/acme/demo/issues/88"),
+        ]
+        _write_jsonl(self.transcript, steps_r1)
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(self.root),
+                stepIdx=8,
+                toolCall={
+                    "name": "invoke_subagent",
+                    "args": {
+                        "TypeName": '"adversarial-reviewer"',
+                        "Prompt": json.dumps(f"{review_gate.REVIEWER_SENTINEL}\nR2"),
+                    },
+                },
+            ),
+            self.settings,
+        )
+
+        # (a) With live_pr=None: MUST block on Missing GitHub Issue (failed `gh issue view` AND `agy-discovered` create ignored!)
+        #     AND Missing GitHub PR, while Round-1's unrelated_issue IS satisfied by step 17's `agy-discovered` create!
+        with mock.patch.object(review_gate, "_query_gh_pr_for_branch", return_value=None):
+            out_a = review_gate.handle_event(
+                self._ev("Stop", cwd=str(self.root), lastUserInput="Implement #55 from parent dir", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+                self.settings,
+            )
+        self.assertEqual(out_a.get("decision"), "continue")
+        self.assertIn("Missing GitHub Issue on `acme/demo`", out_a["reason"])
+        self.assertIn("Missing GitHub PR on `acme/demo`", out_a["reason"])
+        self.assertNotIn("Unfiled `unrelated_issues`", out_a["reason"])
+
+        # (b) Verify Round-1 unrelated_issue IS preserved & blocks when step 17 hadn't run (only failed step 15 ran)!
+        st_path = review_gate.state_file_path(self.cid)
+        st_cur = review_gate.load_state(st_path)
+        st_cur["workflow_gate_blocks"] = 0
+        review_gate.save_state(st_path, st_cur)
+        _write_jsonl(self.transcript, steps_r1[:-2])
+        with mock.patch.object(review_gate, "_query_gh_pr_for_branch", return_value=None):
+            out_b = review_gate.handle_event(
+                self._ev("Stop", cwd=str(self.root), lastUserInput="Implement #55 from parent dir", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+                self.settings,
+            )
+        self.assertEqual(out_b.get("decision"), "continue")
+        self.assertIn("Unfiled `unrelated_issues` (1)", out_b["reason"])
+        self.assertIn("Old dead lock", out_b["reason"])
+
+        # (c) MEDIUM-4: Resumed Draft PR returned by `live_pr` (`isDraft: True`, `state: OPEN`, `body: "Closes #55"`)
+        #     satisfies Issue + PR, MUST STILL block on `PR is still Draft after PASS` (failed `gh pr ready 77` ignored!).
+        st_cur = review_gate.load_state(st_path)
+        st_cur["workflow_gate_blocks"] = 0
+        review_gate.save_state(st_path, st_cur)
+        _write_jsonl(self.transcript, steps_r1)
+        resumed_draft_pr = {
+            "number": 77,
+            "url": "https://github.com/acme/demo/pull/77",
+            "state": "OPEN",
+            "isDraft": True,
+            "body": "Closes #55",
+        }
+        with mock.patch.object(review_gate, "_query_gh_pr_for_branch", return_value=resumed_draft_pr):
+            out_c = review_gate.handle_event(
+                self._ev("Stop", cwd=str(self.root), lastUserInput="Implement #55 from parent dir", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+                self.settings,
+            )
+        self.assertEqual(out_c.get("decision"), "continue")
+        self.assertNotIn("Missing GitHub Issue", out_c["reason"])
+        self.assertNotIn("Missing GitHub PR", out_c["reason"])
+        self.assertIn("PR is still Draft after PASS", out_c["reason"])
+
+        # Verify `_query_gh_pr_for_branch` passes `-R acme/demo`
+        fake_proc = mock.Mock(returncode=0, stdout=json.dumps([resumed_draft_pr]).encode("utf-8"))
+        with mock.patch.object(review_gate.subprocess, "run", return_value=fake_proc) as m_run:
+            got_pr = review_gate._query_gh_pr_for_branch(str(main_repo), "feat/issue-55-r1", "acme/demo")
+            self.assertEqual(got_pr["number"], 77)
+            cmd_called = m_run.call_args[0][0]
+            self.assertIn("-R", cmd_called)
+            self.assertIn("acme/demo", cmd_called)
+
+        # (d) MEDIUM-3: Per-repo `.agy-forge.json` with `enabled: false` honored on Stop even from non-git parent cwd!
+        (main_repo / ".agy-forge.json").write_text(json.dumps({"enabled": False}), encoding="utf-8")
+        out_disabled = review_gate.handle_event(
+            self._ev("Stop", cwd=str(self.root), lastUserInput="Implement #55 from parent dir", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            self.settings,
+        )
+        self.assertEqual(out_disabled, {})
+        (main_repo / ".agy-forge.json").unlink()
+        _git(main_repo, "worktree", "remove", "--force", str(wt_r1))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
