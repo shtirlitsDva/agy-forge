@@ -98,6 +98,12 @@ SEVERITY DEFINITIONS:
   - LOW: Minor cleanup, small naming improvement, trivial redundancy, minor
     defensive guard, or speculative/contrived multi-precondition edge cases
     unlikely to occur in real usage. Does NOT block PASS on its own.
+  - UNRELATED ISSUES (Out of Scope): Real bugs, tech debt, or smells you notice
+    in UNCHANGED / OUT-OF-SCOPE code while reading surrounding files. Report them
+    ONLY under `## Unrelated Issues (Out of Scope)` and `"unrelated_issues"` in
+    the verdict JSON. NEVER count them in `high`, `medium`, `low`, or `plan_gaps`,
+    and NEVER let them block `PASS` on the current PR. The parent agent will
+    silently deduplicate and file them as separate GitHub issues.
 
 ROUND-SPECIFIC DISCIPLINE (CONVERGENCE & LOW COMMON-SENSE CAP):
   - Round 1: Report all verified HIGH, MEDIUM, and concrete actionable LOW
@@ -117,24 +123,36 @@ MANDATORY OUTPUT FORMAT:
 2. `## Findings` grouped under `### HIGH`, `### MEDIUM`, `### LOW` (each with
    `file:line`, concrete proof, why it fails, and exact fix requirement; write
    `None.` if empty).
-3. `## Verification Commands Run` (exact commands + outcomes, or `None`).
-4. At the VERY END of your message, emit this exact fenced verdict block
+3. `## Unrelated Issues (Out of Scope)` (bullet list of any genuine pre-existing
+   bugs/smells spotted outside this PR's scope, with `file:line`, severity, and
+   1-line rationale — or `None.` if empty).
+4. `## Verification Commands Run` (exact commands + outcomes, or `None`).
+5. At the VERY END of your message, emit this exact fenced verdict block
    (parsed deterministically by the review gate hook):
 
 ```adversarial-review-verdict
 {
   "round": <integer>,
-  "plan_source": "<path(s) or 'user prompt'>",
+  "plan_source": "<GH issue #N / path(s) or 'user prompt'>",
   "plan_gaps": <integer count of MISSING/PARTIAL/STUBBED plan items>,
   "counts": {
     "high": <integer>,
     "medium": <integer>,
     "low": <integer>
   },
+  "unrelated_issues": [
+    {
+      "title": "<concise title>",
+      "severity": "HIGH" | "MEDIUM" | "LOW",
+      "location": "file:line",
+      "details": "<1-2 sentence concrete evidence>"
+    }
+  ],
   "verdict": "PASS" | "FAIL"
 }
 ```
 
+Use `"unrelated_issues": []` if none were observed.
 Set `"verdict": "PASS"` ONLY when `high == 0`, `medium == 0`, AND `plan_gaps == 0`.
 Otherwise `"verdict"` MUST be `"FAIL"`.
 ```
@@ -160,7 +178,7 @@ Changed Code Files:
 - <list of changed files>
 
 Diff Inspection Command:
-- <e.g. git status --short && git diff <baseline>>
+- <e.g. gh pr diff <P> or git -C <worktree> diff <base>...HEAD>
 
 Prior Round Findings & Fixes (Round 2+ only):
 - <concise list of previous findings + exact fixes applied + any Round-1 LOWs intentionally declined with 1-line rationale>
@@ -184,7 +202,6 @@ When the reviewer replies:
    - Spawn a **fresh** `adversarial-reviewer` subagent (`Round N+1`) with the updated diff and the summary of fixes.
 2. **If `PASS` (`high == 0`, `medium == 0`, `plan_gaps == 0`):**
    - Do **not** make further code edits after `PASS` (any post-PASS code edit invalidates the code fingerprint and triggers another round).
-   - Note: `git commit` of the already-reviewed code preserves the content fingerprint and does not re-trigger the gate.
-   - Present the final summary to the user, including review rounds taken, fixes made, and any declined LOWs.
+   - Follow `agy-forge-workflow` Phases 5–7: mark Draft PR Ready, merge (`gh pr merge`), fast-forward main, remove worktree, silently deduplicate & file any `unrelated_issues` as `agy-discovered` GitHub issues, and present ONE calm final summary to the user.
 3. **Escalation at `max_rounds`:**
    - If the configured `max_rounds` cap (default `4` in `settings.json`) is reached and HIGH/MEDIUM/plan gaps remain, stop looping and present the full hostile reviewer findings transparently to the user for a decision.

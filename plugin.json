@@ -1,7 +1,7 @@
 {
   "name": "agy-forge",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "shtirlitsDva",
   "repository": "https://github.com/shtirlitsDva/agy-forge",
-  "description": "Disciplined engineering workflow & deterministic maximum-hostility adversarial review loop plugin for Google Antigravity."
+  "description": "Human-cognitive-load-protecting engineering workflow & deterministic adversarial review plugin for Google Antigravity (worktrees, GitHub Issues/sub-issues, Draft PRs, unrelated-issue filing, per-repo config)."
 }

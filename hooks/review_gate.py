@@ -39,10 +39,30 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_PATH = PLUGIN_ROOT / "settings.json"
 STATE_DIR = PLUGIN_ROOT / ".state"
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+REPO_CONFIG_RELPATHS = (".agy-forge.json", ".gemini/agy-forge.json")
+
+DEFAULT_WORKFLOW_SETTINGS: dict[str, Any] = {
+    "require_worktree": True,
+    "protected_branches": ["main", "master", "dev", "develop"],
+    "base_branch": "auto",
+    "worktree_root": "../",
+    "require_github_issue": True,
+    "require_github_pr": True,
+    "pr_draft_during_review": True,
+    "pr_auto_merge": True,
+    "pr_merge_strategy": "rebase",
+    "pr_review_comments": True,
+    "use_sub_issues": True,
+    "file_unrelated_issues": True,
+    "unrelated_issue_label": "agy-discovered",
+    "github_remote": "origin",
+    "allow_no_github_fallback": True,
+}
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
     "max_rounds": 4,
+    "workflow": dict(DEFAULT_WORKFLOW_SETTINGS),
     "doc_extensions": [
         ".md",
         ".mdx",
@@ -115,33 +135,277 @@ SUBAGENT_MSG_HEADER_RE = re.compile(
     r"\[Message\]\s+timestamp=\S+\s+sender=(\S+)\s+priority=\S+\s+content=(.*)",
     re.DOTALL,
 )
+GH_ISSUE_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b",
+    re.IGNORECASE,
+)
+GH_PR_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)\b",
+    re.IGNORECASE,
+)
+USER_ISSUE_REF_RE = re.compile(
+    r"(?:https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/(\d+)\b|(?<![A-Za-z0-9_])#(\d+)\b)",
+    re.IGNORECASE,
+)
+
+
+def _merge_typed_settings(base: dict[str, Any], raw: Any) -> dict[str, Any]:
+    """Deep-merge raw settings dict into a typed schema dict, ignoring null/wrong-typed overrides."""
+    merged: dict[str, Any] = {}
+    for k, v in base.items():
+        if isinstance(v, dict):
+            merged[k] = dict(v)
+        elif isinstance(v, list):
+            merged[k] = list(v)
+        else:
+            merged[k] = v
+    if not isinstance(raw, dict):
+        return merged
+    for key, default_val in base.items():
+        if key not in raw or raw[key] is None:
+            continue
+        val = raw[key]
+        if isinstance(default_val, dict):
+            if isinstance(val, dict):
+                merged[key] = _merge_typed_settings(default_val, val)
+        elif isinstance(default_val, bool):
+            if isinstance(val, bool):
+                merged[key] = val
+        elif isinstance(default_val, int):
+            if isinstance(val, int) and not isinstance(val, bool):
+                merged[key] = val
+        elif isinstance(default_val, list):
+            if isinstance(val, list):
+                merged[key] = [str(x) for x in val if isinstance(x, str) and x]
+        elif isinstance(default_val, str):
+            if isinstance(val, str) and val.strip():
+                merged[key] = val.strip()
+    return merged
 
 
 def load_settings(settings_path: Path = SETTINGS_PATH) -> dict[str, Any]:
-    merged = dict(DEFAULT_SETTINGS)
+    merged = _merge_typed_settings(DEFAULT_SETTINGS, None)
     try:
         if settings_path.is_file():
             raw = json.loads(settings_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for key, default_val in DEFAULT_SETTINGS.items():
-                    if key not in raw or raw[key] is None:
-                        continue
-                    val = raw[key]
-                    if isinstance(default_val, bool):
-                        if isinstance(val, bool):
-                            merged[key] = val
-                    elif isinstance(default_val, int):
-                        if isinstance(val, int) and not isinstance(val, bool):
-                            merged[key] = val
-                    elif isinstance(default_val, list):
-                        if isinstance(val, list):
-                            merged[key] = [str(x) for x in val if isinstance(x, str) and x]
-                    elif isinstance(default_val, str):
-                        if isinstance(val, str) and val.strip():
-                            merged[key] = val.strip()
+            merged = _merge_typed_settings(DEFAULT_SETTINGS, raw)
     except Exception:
         pass
     return merged
+
+
+def _is_linked_worktree(repo_root: str) -> bool:
+    if not repo_root:
+        return False
+    return os.path.isfile(os.path.join(repo_root, ".git"))
+
+
+def _resolve_main_repo_root(path_or_cwd: str, timeout: float = 2.0) -> str:
+    """Resolve the main repository root (even when given a linked worktree path)."""
+    if not path_or_cwd:
+        return ""
+    root = git_repo_root(path_or_cwd, timeout=timeout)
+    if not root:
+        return ""
+    if _is_linked_worktree(root):
+        common = git_common_dir(root, timeout=timeout)
+        if common and os.path.basename(common.rstrip("/\\")).lower() == ".git":
+            parent = os.path.dirname(common.rstrip("/\\"))
+            if parent and os.path.isdir(parent):
+                return _resolve_abs(parent)
+    return _resolve_abs(root)
+
+
+def load_effective_settings(
+    base_settings: dict[str, Any],
+    cwd_or_repo: str,
+    timeout: float = 2.0,
+) -> dict[str, Any]:
+    """Deep-merge optional per-repo `.agy-forge.json` (from the main repo root) over global settings."""
+    merged = _merge_typed_settings(DEFAULT_SETTINGS, base_settings)
+    if not cwd_or_repo:
+        return merged
+    main_root = _resolve_main_repo_root(cwd_or_repo, timeout=timeout)
+    if not main_root:
+        return merged
+    for rel in REPO_CONFIG_RELPATHS:
+        cfg_path = Path(main_root) / rel
+        try:
+            if cfg_path.is_file():
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return _merge_typed_settings(merged, raw)
+        except Exception:
+            pass
+    return merged
+
+
+def _is_repo_config_path(target_path: str, cwd: str) -> bool:
+    abs_p = _resolve_abs(target_path, cwd)
+    if not abs_p:
+        return False
+    norm = _norm_posix(abs_p).lower()
+    return (
+        norm == ".agy-forge.json"
+        or norm.endswith("/.agy-forge.json")
+        or norm.endswith("/.gemini/agy-forge.json")
+    )
+
+
+def _user_authorized_config_edit(last_user_input: str, latest_user_text: str) -> bool:
+    combined = f"{last_user_input or ''} {latest_user_text or ''}".lower()
+    if any(tok in combined for tok in ("agy-forge", ".agy-forge.json", "forge-setup", "forge setup")):
+        return True
+    if "configure" in combined and "forge" in combined:
+        return True
+    return False
+
+
+def _has_worktree_skip_token(text: str) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    return "#noworktree" in low or "[skip-worktree]" in low
+
+
+def _has_gh_skip_token(text: str) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    return "#nogh" in low or "[skip-gh]" in low
+
+
+def _parse_github_slug_from_url(url: str) -> str:
+    """Extract lowercase `owner/repo` from a GitHub remote URL, or '' for non-GitHub URLs."""
+    u = (url or "").strip()
+    if not u:
+        return ""
+    m = re.match(
+        r"^(?:https?://(?:[^@/\s]+@)?|ssh://(?:[^@/\s]+@)?|git@)github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+        u,
+        re.IGNORECASE,
+    )
+    return m.group(1).lower() if m else ""
+
+
+def _get_github_repo_slug(repo_root: str, remote_name: str = "origin", timeout: float = 2.0) -> str:
+    if not repo_root or not os.path.isdir(repo_root):
+        return ""
+    rc, out = _run_git(repo_root, ["remote", "get-url", remote_name or "origin"], timeout=timeout)
+    if rc != 0:
+        return ""
+    return _parse_github_slug_from_url(out.decode("utf-8", "replace").strip())
+
+
+def _extract_gh_command_info(cmd_line: str) -> dict[str, Any] | None:
+    """Inspect a run_command string for real `gh` CLI subcommands (never fooled by `echo`)."""
+    if not cmd_line or "gh" not in cmd_line.lower():
+        return None
+    actions: list[str] = []
+    issue_labels: list[str] = []
+    pr_draft = False
+    for seg in _split_shell_segments_with_groups(cmd_line):
+        if seg in ("(", ")", "$(", "`(", "`)"):
+            continue
+        try:
+            tokens = _split_shell_tokens(seg)
+        except ValueError:
+            tokens = seg.split()
+        if not tokens:
+            continue
+        tokens, _ = _strip_command_prefixes(tokens, "")
+        if not tokens:
+            continue
+        head_tok = os.path.basename(tokens[0]).lower()
+        head_noext = head_tok[:-4] if head_tok.endswith(".exe") else head_tok
+        inner = _unwrap_shell_wrapper_script(head_noext, tokens)
+        if inner:
+            sub_info = _extract_gh_command_info(inner)
+            if sub_info:
+                actions.extend(sub_info["actions"])
+                issue_labels.extend(sub_info.get("issue_labels") or [])
+                pr_draft = pr_draft or bool(sub_info["pr_draft"])
+            continue
+        if head_noext != "gh" or len(tokens) < 2:
+            continue
+        sub1 = tokens[1].lower()
+        sub2 = tokens[2].lower() if len(tokens) >= 3 and not tokens[2].startswith("-") else ""
+        if sub1 in ("issue", "pr") and sub2:
+            act = f"{sub1}:{sub2}"
+            actions.append(act)
+            rest = tokens[3:]
+            if act == "pr:create":
+                if any(a.lower() == "--draft" or a == "-d" for a in rest):
+                    pr_draft = True
+            elif act in ("issue:create", "issue:list"):
+                k = 0
+                while k < len(rest):
+                    tok = rest[k]
+                    low_tok = tok.lower()
+                    if low_tok in ("-l", "--label") and k + 1 < len(rest):
+                        for part in rest[k + 1].split(","):
+                            if part.strip():
+                                issue_labels.append(part.strip().lower())
+                        k += 2
+                        continue
+                    if low_tok.startswith(("--label=", "-l=")):
+                        for part in tok.split("=", 1)[1].split(","):
+                            if part.strip():
+                                issue_labels.append(part.strip().lower())
+                    k += 1
+        elif sub1 == "api":
+            actions.append("api")
+    if not actions:
+        return None
+    return {"actions": actions, "pr_draft": pr_draft, "issue_labels": issue_labels}
+
+
+def _query_gh_pr_for_branch(
+    repo_root: str,
+    branch_name: str,
+    gh_slug: str,
+    timeout: float = 5.0,
+) -> dict[str, Any] | None:
+    """Optional read-only live `gh pr list` fallback when resuming an existing PR branch."""
+    if not repo_root or not branch_name or not gh_slug:
+        return None
+    try:
+        p = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--head",
+                branch_name,
+                "--state",
+                "all",
+                "--limit",
+                "5",
+                "--json",
+                "number,url,state,isDraft,body",
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    if p.returncode != 0:
+        return None
+    try:
+        prs = json.loads(p.stdout.decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if not isinstance(prs, list):
+        return None
+    for pr in prs:
+        if not isinstance(pr, dict):
+            continue
+        url = str(pr.get("url") or "")
+        m = GH_PR_URL_RE.search(url)
+        if m and m.group(1).lower() == gh_slug:
+            return pr
+    return None
 
 
 def _norm_posix(path_str: str) -> str:
@@ -213,6 +477,8 @@ def is_ignored_path(
             return True
 
     if _is_gate_state_path(path_str, base_dir):
+        return True
+    if _is_repo_config_path(path_str, base_dir):
         return True
 
     # Always ignore Antigravity internal brain / system_generated files.
@@ -2361,7 +2627,6 @@ def _fallback_matches_worktree_spec(
     """
     bname = os.path.basename(wt_path).lower()
     br_low = (wt_branch or "").lower()
-    wt_parent_cmp = _norm_compare(os.path.dirname(wt_path))
     for spec in specs:
         if spec.get("detached") and br_low:
             continue
@@ -4021,6 +4286,31 @@ def _parse_verdict_obj(obj: Any, settings: dict[str, Any]) -> dict[str, Any] | N
         and medium == 0
         and (not fail_on_plan or plan_gaps == 0)
     )
+    raw_unrelated = obj.get("unrelated_issues")
+    unrelated_issues: list[dict[str, str]] = []
+    if isinstance(raw_unrelated, list):
+        for item in raw_unrelated:
+            if isinstance(item, dict):
+                title = str(item.get("title") or "").strip()
+                details = str(item.get("details") or "").strip()
+                if title or details:
+                    unrelated_issues.append(
+                        {
+                            "title": title or details[:80],
+                            "severity": str(item.get("severity") or "LOW").upper(),
+                            "location": str(item.get("location") or "").strip(),
+                            "details": details,
+                        }
+                    )
+            elif isinstance(item, str) and item.strip():
+                unrelated_issues.append(
+                    {
+                        "title": item.strip(),
+                        "severity": "LOW",
+                        "location": "",
+                        "details": "",
+                    }
+                )
     return {
         "verdict": verdict,
         "high": high,
@@ -4029,6 +4319,7 @@ def _parse_verdict_obj(obj: Any, settings: dict[str, Any]) -> dict[str, Any] | N
         "plan_gaps": plan_gaps,
         "round": round_num if round_num is not None else 0,
         "plan_source": str(obj.get("plan_source") or ""),
+        "unrelated_issues": unrelated_issues,
         "passed": passed,
     }
 
@@ -4069,7 +4360,8 @@ def scan_transcript_reviews(
         "last_code_edit_step": -1,
         "edit_paths": [],
         "edit_events": [],  # list of (planner_step, abs_path)
-        "worktree_add_events": [],  # list of (planner_step, result_step, resolved_wt_path, branch_hint, has_trailing_cmd)
+        "worktree_add_events": [],  # list of (planner_step, result_step, resolved_wt_path, branch_hint, has_trailing_cmd, is_dynamic)
+        "gh_events": [],  # list of verified DONE `gh` CLI invocations & extracted GitHub URLs
         "planner_responses": 0,
         "has_code_edit_tool": False,
         "has_non_readonly_command": False,
@@ -4089,6 +4381,7 @@ def scan_transcript_reviews(
     edit_paths: list[str] = []
     edit_events: list[tuple[int, str]] = []
     worktree_add_events: list[tuple[int, int, str, str, bool, bool]] = []
+    gh_events: list[dict[str, Any]] = []
 
     try:
         with open(read_path, "r", encoding="utf-8", errors="replace") as f:
@@ -4127,9 +4420,13 @@ def scan_transcript_reviews(
                             if could_head:
                                 result["has_head_mutating_command"] = True
                             wt_specs = _parse_worktree_add_specs(cmd_line, cwd)
-                            pending_tools.append(
-                                (step_idx, name, wt_specs if wt_specs else None)
+                            gh_info = _extract_gh_command_info(cmd_line)
+                            payload_rc = (
+                                {"wt_specs": wt_specs, "gh_info": gh_info}
+                                if (wt_specs or gh_info)
+                                else None
                             )
+                            pending_tools.append((step_idx, name, payload_rc))
                         elif name == "invoke_subagent":
                             is_rev = _is_reviewer_invocation(args, settings)
                             pending_tools.append((step_idx, name, is_rev))
@@ -4154,7 +4451,7 @@ def scan_transcript_reviews(
                             edit_paths.append(t_payload)
                             edit_events.append((t_planner_step, t_payload))
                         elif t_name == "run_command" and t_payload:
-                            for spec in t_payload:
+                            for spec in (t_payload.get("wt_specs") or []):
                                 worktree_add_events.append(
                                     (
                                         t_planner_step,
@@ -4164,6 +4461,30 @@ def scan_transcript_reviews(
                                         bool(spec.get("has_trailing_cmd")),
                                         bool(spec.get("is_dynamic")),
                                     )
+                                )
+                            gh_info = t_payload.get("gh_info")
+                            if gh_info and status == "DONE":
+                                gh_text = content
+                                if "content" in (step.get("truncated_fields") or []):
+                                    full_gh = _load_full_step_content(transcript_path, step_idx)
+                                    if full_gh:
+                                        gh_text = full_gh
+                                gh_events.append(
+                                    {
+                                        "planner_step": t_planner_step,
+                                        "result_step": step_idx,
+                                        "actions": list(gh_info.get("actions") or []),
+                                        "pr_draft": bool(gh_info.get("pr_draft")),
+                                        "issue_labels": list(gh_info.get("issue_labels") or []),
+                                        "issue_urls": [
+                                            (slug.lower(), int(num))
+                                            for slug, num in GH_ISSUE_URL_RE.findall(gh_text)
+                                        ],
+                                        "pr_urls": [
+                                            (slug.lower(), int(num))
+                                            for slug, num in GH_PR_URL_RE.findall(gh_text)
+                                        ],
+                                    }
                                 )
                         elif t_name == "invoke_subagent" and t_payload and status == "DONE":
                             m = SUBAGENT_CREATED_RE.search(content)
@@ -4205,6 +4526,7 @@ def scan_transcript_reviews(
     result["edit_paths"] = edit_paths
     result["edit_events"] = edit_events
     result["worktree_add_events"] = worktree_add_events
+    result["gh_events"] = gh_events
     result["reviewer_spawns"] = reviewer_spawns
     return result
 
@@ -4436,7 +4758,9 @@ def _try_seal_pass_verdicts(
         "worktree_seals": worktree_seals,
         "reviewed_rel_hashes_by_repo": reviewed_by_repo,
         "non_git_hashes": non_git_hashes,
+        "unrelated_issues": list(best.get("unrelated_issues") or []),
     }
+    state["turn_had_code_changes"] = True
     # Clear pre-PASS tool_edits and tracked worktrees so deleted worktree paths are not
     # re-hashed forever; only post-PASS edits/worktrees will repopulate them.
     state["tool_edits"] = {}
@@ -4448,6 +4772,7 @@ def _try_seal_pass_verdicts(
     state["worktree_retired_watermarks"] = {}
     state["dynamic_fallback_resolved_steps"] = []
     state["gate_blocks"] = 0
+    state["workflow_gate_blocks"] = 0
     return True
 
 
@@ -4484,15 +4809,171 @@ def _init_turn_state(
         "spawn_fingerprints": {},
         "stamped_verdicts": {},
         "pass_seal": None,
+        "turn_had_code_changes": False,
         "gate_blocks": 0,
+        "workflow_gate_blocks": 0,
     }
+
+
+def _evaluate_github_workflow_gate(
+    state: dict[str, Any],
+    scan: dict[str, Any],
+    settings: dict[str, Any],
+    cwd: str,
+    latest_user_text: str,
+    last_user_input: str,
+) -> str | None:
+    """Return a Stop block reason if strict GitHub workflow requirements (Issue, PR, Ready/Merge,
+    unrelated_issues filing) are incomplete after code passed review; otherwise None.
+    """
+    if _has_gh_skip_token(last_user_input) or _has_gh_skip_token(latest_user_text):
+        return None
+    wf = settings.get("workflow") if isinstance(settings.get("workflow"), dict) else {}
+    req_issue = bool(wf.get("require_github_issue", True))
+    req_pr = bool(wf.get("require_github_pr", True))
+    file_unrelated = bool(wf.get("file_unrelated_issues", True))
+    if not (req_issue or req_pr or file_unrelated):
+        return None
+
+    base_root = str((state.get("baseline") or {}).get("repo_root") or "")
+    main_root = _resolve_main_repo_root(base_root or cwd, timeout=2.0)
+    if not main_root:
+        return None
+
+    remote_name = str(wf.get("github_remote") or "origin")
+    gh_slug = _get_github_repo_slug(main_root, remote_name=remote_name, timeout=2.0)
+    if not gh_slug:
+        if bool(wf.get("allow_no_github_fallback", True)):
+            return None
+        return (
+            "[AGY-FORGE WORKFLOW GATE — STOP BLOCKED]\n"
+            f"No GitHub remote (`{remote_name}`) detected and `workflow.allow_no_github_fallback` is false.\n"
+            "Configure this repository with `.agy-forge.json` (run the `agy-forge-setup` skill) or add a GitHub remote."
+        )
+
+    gh_events: list[dict[str, Any]] = list(scan.get("gh_events") or [])
+    user_has_issue_ref = bool(
+        USER_ISSUE_REF_RE.search(latest_user_text or "") or USER_ISSUE_REF_RE.search(last_user_input or "")
+    )
+
+    has_issue = False
+    has_pr = False
+    latest_pr_create_step = -1
+    latest_pr_was_draft = False
+    latest_pr_finalized_step = -1
+
+    for ev in gh_events:
+        actions = set(ev.get("actions") or [])
+        p_step = int(ev.get("planner_step", -1))
+        issue_slugs = {slug for slug, _num in (ev.get("issue_urls") or [])}
+        pr_slugs = {slug for slug, _num in (ev.get("pr_urls") or [])}
+
+        if "issue:create" in actions and gh_slug in issue_slugs:
+            has_issue = True
+        if "issue:view" in actions and (gh_slug in issue_slugs or user_has_issue_ref):
+            has_issue = True
+
+        if "pr:create" in actions and gh_slug in pr_slugs:
+            has_pr = True
+            if p_step >= latest_pr_create_step:
+                latest_pr_create_step = p_step
+                latest_pr_was_draft = bool(ev.get("pr_draft"))
+        if ("pr:view" in actions or "pr:merge" in actions) and gh_slug in pr_slugs:
+            has_pr = True
+        if "pr:ready" in actions or "pr:merge" in actions:
+            latest_pr_finalized_step = max(latest_pr_finalized_step, p_step)
+
+    # Live fallback for resumed PR branches when transcript lacks `gh pr create` / `gh issue create`.
+    live_pr: dict[str, Any] | None = None
+    if (req_pr and not has_pr) or (req_issue and not has_issue) or (
+        latest_pr_was_draft and latest_pr_finalized_step < latest_pr_create_step
+    ):
+        cand_branches: list[str] = []
+        seal = _get_valid_pass_seal(state, scan)
+        for wt_s in ((seal or {}).get("worktree_seals") or {}).values():
+            br = str((wt_s or {}).get("branch") or "")
+            if br and br not in cand_branches:
+                cand_branches.append(br)
+        for wt_s in (state.get("tracked_worktrees") or {}).values():
+            br = str((wt_s or {}).get("branch") or "")
+            if br and br not in cand_branches:
+                cand_branches.append(br)
+        cur_br = _git_current_branch(main_root, timeout=2.0)
+        protected_set = {b.lower() for b in (wf.get("protected_branches") or ["main", "master", "dev", "develop"])}
+        if cur_br and cur_br.lower() not in protected_set and cur_br not in cand_branches:
+            cand_branches.append(cur_br)
+        for br in cand_branches:
+            live_pr = _query_gh_pr_for_branch(main_root, br, gh_slug, timeout=5.0)
+            if live_pr:
+                has_pr = True
+                pr_body = str(live_pr.get("body") or "")
+                if USER_ISSUE_REF_RE.search(pr_body):
+                    has_issue = True
+                break
+
+    missing: list[str] = []
+    if req_issue and not has_issue:
+        missing.append(
+            f"- Missing GitHub Issue on `{gh_slug}`: create one with `gh issue create` (or inspect the referenced issue with `gh issue view <N>`)."
+        )
+    if req_pr and not has_pr:
+        missing.append(
+            f"- Missing GitHub PR on `{gh_slug}`: push your worktree branch and open a PR (`gh pr create --draft --body \"Closes #<N>\"`)."
+        )
+    if (
+        req_pr
+        and has_pr
+        and bool(wf.get("pr_draft_during_review", True))
+        and bool(wf.get("pr_auto_merge", True))
+        and latest_pr_was_draft
+        and latest_pr_finalized_step < latest_pr_create_step
+    ):
+        live_still_draft = live_pr is None or (
+            bool(live_pr.get("isDraft")) and str(live_pr.get("state") or "").upper() != "MERGED"
+        )
+        if live_still_draft:
+            strategy = str(wf.get("pr_merge_strategy") or "rebase")
+            missing.append(
+                f"- PR is still Draft after PASS: mark Ready (`gh pr ready`), merge (`gh pr merge --{strategy} --delete-branch`), fast-forward main, and remove the worktree."
+            )
+
+    if file_unrelated:
+        seal = _get_valid_pass_seal(state, scan)
+        unrelated = list((seal or {}).get("unrelated_issues") or [])
+        seal_reply = int((seal or {}).get("reply_step", -1)) if seal else -1
+        if unrelated and seal_reply >= 0:
+            label = str(wf.get("unrelated_issue_label") or "agy-discovered")
+            label_low = label.lower()
+            handled_unrelated = any(
+                max(int(ev.get("planner_step", -1)), int(ev.get("result_step", -1))) > seal_reply
+                and label_low in {str(lb).lower() for lb in (ev.get("issue_labels") or [])}
+                and (
+                    ("issue:create" in (ev.get("actions") or []) and gh_slug in {s for s, _ in (ev.get("issue_urls") or [])})
+                    or ("issue:list" in (ev.get("actions") or []))
+                )
+                for ev in gh_events
+            )
+            if not handled_unrelated:
+                titles = ", ".join(u.get("title", "")[:60] for u in unrelated[:5])
+                missing.append(
+                    f"- Unfiled `unrelated_issues` ({len(unrelated)}) from reviewer ({titles}): "
+                    f"silently deduplicate via `gh issue list --state open --label {label}` and file new issues via `gh issue create --label {label}`."
+                )
+
+    if not missing:
+        return None
+    return (
+        f"[AGY-FORGE WORKFLOW GATE — STOP BLOCKED ({gh_slug})]\n"
+        "Code review passed, but required Forge workflow steps are incomplete:\n"
+        + "\n".join(missing)
+        + "\n\nComplete the item(s) above (or configure per-repo overrides in `.agy-forge.json` via `agy-forge-setup`, or opt out with `#nogh`)."
+    )
 
 
 def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> dict[str, Any]:
     event = str(ev.get("hookEventName") or "")
-    if settings is None:
-        settings = load_settings()
-    if not settings.get("enabled", True):
+    base_settings = load_settings() if settings is None else _merge_typed_settings(DEFAULT_SETTINGS, settings)
+    if not base_settings.get("enabled", True):
         return {"decision": "allow"} if event == "PreToolUse" else {}
 
     cid = str(ev.get("conversationId") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "")
@@ -4505,7 +4986,9 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
 
     # PreToolUse:
     # 1. Enforce strict read-only boundary inside the adversarial reviewer subagent.
-    # 2. Prevent any agent from tampering with the gate's state files.
+    # 2. Prevent any agent from tampering with gate state files or unauthorized `.agy-forge.json`.
+    # 3. Enforce `workflow.require_worktree` by blocking non-doc code edits on protected branches
+    #    in the main checkout (directing the agent to work inside an isolated git worktree).
     # IMPORTANT: Antigravity PreToolUse hooks MUST emit explicit {"decision": "allow"}
     # when permitting a tool call; returning {} is treated as a denial.
     if event == "PreToolUse":
@@ -4513,7 +4996,7 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
         tool_name = str(tool_call.get("name") or "")
         args = tool_call.get("args") or {}
         if tool_name in ("write_file", "edit_file"):
-            if is_reviewer and settings.get("block_reviewer_writes", True):
+            if is_reviewer and base_settings.get("block_reviewer_writes", True):
                 return {
                     "decision": "deny",
                     "reason": (
@@ -4527,6 +5010,61 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                     "decision": "deny",
                     "reason": "Modifying adversarial-review gate state files is not permitted.",
                 }
+            if target_path and not is_subagent:
+                abs_p = _resolve_abs(target_path, cwd)
+                file_repo = _git_root_for_file(abs_p, {}, timeout=2.0) if abs_p else ""
+                eff_settings = load_effective_settings(base_settings, file_repo or cwd, timeout=2.0)
+                if not eff_settings.get("enabled", True):
+                    return {"decision": "allow"}
+                _, latest_user_text = find_latest_user_turn(transcript_path)
+                if _is_repo_config_path(abs_p, cwd):
+                    if _user_authorized_config_edit(last_user_input, latest_user_text):
+                        return {"decision": "allow"}
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            "Modifying `.agy-forge.json` is only permitted when the user explicitly "
+                            "requests agy-forge setup or configuration (e.g. `agy-forge-setup`)."
+                        ),
+                    }
+                wf = eff_settings.get("workflow") if isinstance(eff_settings.get("workflow"), dict) else {}
+                if (
+                    bool(wf.get("require_worktree", True))
+                    and file_repo
+                    and not _is_linked_worktree(file_repo)
+                    and not is_ignored_path(abs_p, eff_settings, artifact_dir, base_dir=cwd)
+                    and not is_doc_file(abs_p, eff_settings)
+                    and not _has_skip_token(last_user_input, eff_settings)
+                    and not _has_skip_token(latest_user_text, eff_settings)
+                    and not _has_worktree_skip_token(last_user_input)
+                    and not _has_worktree_skip_token(latest_user_text)
+                ):
+                    rc_h, _ = _run_git(file_repo, ["rev-parse", "--verify", "HEAD"], timeout=2.0)
+                    if rc_h == 0:
+                        cur_br = _git_current_branch(file_repo, timeout=2.0)
+                        protected_set = {
+                            b.lower()
+                            for b in (wf.get("protected_branches") or ["main", "master", "dev", "develop"])
+                        }
+                        base_br = str(wf.get("base_branch") or "auto").strip().lower()
+                        if base_br and base_br != "auto":
+                            protected_set.add(base_br)
+                        if (not cur_br) or (cur_br.lower() in protected_set):
+                            br_label = cur_br or "detached HEAD"
+                            wt_root_hint = str(wf.get("worktree_root") or "../").rstrip("/\\")
+                            repo_name = os.path.basename(file_repo.rstrip("/\\")) or "repo"
+                            return {
+                                "decision": "deny",
+                                "reason": (
+                                    f"[AGY-FORGE WORKTREE GUARD] Direct code edits on protected branch `{br_label}` "
+                                    "in the main checkout are blocked (`workflow.require_worktree: true`).\n"
+                                    "Required steps:\n"
+                                    "1. If not done yet, create/identify the GitHub Issue (`gh issue create` or `gh issue view <N>`).\n"
+                                    f"2. Create an isolated worktree: `git worktree add -b feat/issue-<N>-<slug> {wt_root_hint}/{repo_name}_issue-<N> {cur_br or 'HEAD'}`.\n"
+                                    "3. Perform all code edits inside that worktree directory.\n"
+                                    "(To customize per-repo rules, run `agy-forge-setup` to edit `.agy-forge.json`, or opt out with `#noworktree`.)"
+                                ),
+                            }
         return {"decision": "allow"}
 
     # Subagents never enter the top-level review gate (prevents recursion).
@@ -4535,6 +5073,10 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
 
     st_path = state_file_path(cid)
     state = load_state(st_path)
+    repo_hint = str((state.get("baseline") or {}).get("repo_root") or "") or cwd
+    settings = load_effective_settings(base_settings, repo_hint, timeout=2.0)
+    if not settings.get("enabled", True):
+        return {}
 
     if event == "PreInvocation":
         latest_user_step, _latest_user_text = find_latest_user_turn(transcript_path)
@@ -4596,6 +5138,7 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 abs_p = _resolve_abs(p, cwd)
                 if not is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd) and not is_doc_file(abs_p, settings):
                     state["last_code_edit_step"] = max(int(state.get("last_code_edit_step", -1)), step_idx)
+                    state["turn_had_code_changes"] = True
                     edits = state.setdefault("tool_edits", {})
                     edits[abs_p] = file_sha256(Path(abs_p))
                     file_repo = _git_root_for_file(abs_p, {}, timeout=4.0)
@@ -4847,13 +5390,33 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
         fingerprint = changes["fingerprint"]
 
         if not code_files:
-            # Pure Q&A, docs-only edits, or sealed PASS with zero unreviewed post-PASS edits.
+            # Pure Q&A, docs-only edits, reverted no-op, or sealed PASS with zero unreviewed post-PASS edits.
+            if _get_valid_pass_seal(state, scan) is not None:
+                wf_reason = _evaluate_github_workflow_gate(
+                    state, scan, settings, cwd, latest_user_text, last_user_input
+                )
+                if wf_reason:
+                    wf_blocks = int(state.get("workflow_gate_blocks", 0))
+                    if wf_blocks < 2:
+                        state["workflow_gate_blocks"] = wf_blocks + 1
+                        save_state(st_path, state)
+                        return {"decision": "continue", "reason": wf_reason}
             return {}
 
+        state["turn_had_code_changes"] = True
         last_edit_step = max(int(state.get("last_code_edit_step", -1)), scan["last_code_edit_step"])
         state["last_code_edit_step"] = last_edit_step
 
         if _try_seal_pass_verdicts(state, scan, changes, cwd, settings, artifact_dir, git_timeout=8.0):
+            wf_reason = _evaluate_github_workflow_gate(
+                state, scan, settings, cwd, latest_user_text, last_user_input
+            )
+            if wf_reason:
+                wf_blocks = int(state.get("workflow_gate_blocks", 0))
+                if wf_blocks < 2:
+                    state["workflow_gate_blocks"] = wf_blocks + 1
+                    save_state(st_path, state)
+                    return {"decision": "continue", "reason": wf_reason}
             save_state(st_path, state)
             return {}
 

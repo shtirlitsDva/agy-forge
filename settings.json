@@ -1,6 +1,28 @@
 {
   "enabled": true,
   "max_rounds": 4,
+  "workflow": {
+    "require_worktree": true,
+    "protected_branches": [
+      "main",
+      "master",
+      "dev",
+      "develop"
+    ],
+    "base_branch": "auto",
+    "worktree_root": "../",
+    "require_github_issue": true,
+    "require_github_pr": true,
+    "pr_draft_during_review": true,
+    "pr_auto_merge": true,
+    "pr_merge_strategy": "rebase",
+    "pr_review_comments": true,
+    "use_sub_issues": true,
+    "file_unrelated_issues": true,
+    "unrelated_issue_label": "agy-discovered",
+    "github_remote": "origin",
+    "allow_no_github_fallback": true
+  },
   "doc_extensions": [
     ".md",
     ".mdx",
