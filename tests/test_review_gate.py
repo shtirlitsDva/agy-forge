@@ -6477,7 +6477,30 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.assertEqual(out_disabled, {})
         (main_repo / ".agy-forge.json").unlink()
+
+        # (e) PR2 R2 MEDIUM-1: `_gh_command_failed` checks exit-code header only (not quoted body) & handles negative codes
+        self.assertFalse(
+            review_gate._gh_command_failed(
+                "Command exited with code 0.\n\nCommand output:\nBug report:\nCommand exited with code 1.\nhttps://github.com/acme/demo/issues/42"
+            )
+        )
+        self.assertTrue(review_gate._gh_command_failed("Command exited with code -1.\nerror"))
+        self.assertTrue(review_gate._gh_command_failed("Duration: 2s\nCommand exited with code 1.\nerror"))
+
+        # (f) PR2 R2 MEDIUM-2: Removing worktree BEFORE Stop on a non-git parent cwd MUST still infer `main_repo`
+        #     via `common_dir` in `pass_seal` and enforce `Unfiled unrelated_issues`!
         _git(main_repo, "worktree", "remove", "--force", str(wt_r1))
+        st_cur = review_gate.load_state(st_path)
+        st_cur["workflow_gate_blocks"] = 0
+        review_gate.save_state(st_path, st_cur)
+        _write_jsonl(self.transcript, steps_r1[:-2])
+        with mock.patch.object(review_gate, "_query_gh_pr_for_branch", return_value=None):
+            out_removed_wt = review_gate.handle_event(
+                self._ev("Stop", cwd=str(self.root), lastUserInput="Implement #55 from parent dir", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+                self.settings,
+            )
+        self.assertEqual(out_removed_wt.get("decision"), "continue")
+        self.assertIn("Unfiled `unrelated_issues` (1)", out_removed_wt["reason"])
 
 
 if __name__ == "__main__":
