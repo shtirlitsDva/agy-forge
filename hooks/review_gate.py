@@ -277,13 +277,30 @@ def _user_authorized_config_edit(last_user_input: str, latest_user_text: str) ->
     return False
 
 
-_GH_NONZERO_EXIT_RE = re.compile(r"(?m)^\s*Command exited with code\s+([1-9]\d*)\b", re.IGNORECASE)
+_GH_EXIT_CODE_RE = re.compile(r"(?m)^\s*Command exited with code\s+(-?\d+)\b", re.IGNORECASE)
 _PS_VAR_ASSIGN_RE = re.compile(r"^\$[A-Za-z_][A-Za-z0-9_]*=$")
 
 
 def _gh_command_failed(output_text: str) -> bool:
-    """Return True if a run_command GENERIC result reported a non-zero exit code (PR2 HIGH-1)."""
-    return bool(output_text and _GH_NONZERO_EXIT_RE.search(output_text))
+    """Return True if a run_command GENERIC header reported a non-zero exit code (PR2 HIGH-1 / R2 MEDIUM-1)."""
+    if not output_text:
+        return False
+    header = output_text.split("Command output:", 1)[0]
+    m = _GH_EXIT_CODE_RE.search(header)
+    if not m:
+        return False
+    return int(m.group(1)) != 0
+
+
+def _main_repo_from_common_dir(common_dir: str, timeout: float = 2.0) -> str:
+    if not common_dir:
+        return ""
+    norm_c = common_dir.rstrip("/\\")
+    if os.path.basename(norm_c).lower() == ".git":
+        parent = os.path.dirname(norm_c)
+        if parent and os.path.isdir(parent):
+            return _resolve_main_repo_root(parent, timeout=timeout)
+    return ""
 
 
 def _infer_active_repo_root(
@@ -292,7 +309,7 @@ def _infer_active_repo_root(
     cwd: str,
     timeout: float = 2.0,
 ) -> str:
-    """Resolve the active main repo root even when cwd is a non-git parent directory (PR2 MEDIUM-3)."""
+    """Resolve the active main repo root even when cwd is a non-git parent directory or after worktree removal (PR2 MEDIUM-3 / R2 MEDIUM-2)."""
     base_root = str((state.get("baseline") or {}).get("repo_root") or "")
     main_root = _resolve_main_repo_root(base_root or cwd, timeout=timeout)
     if main_root:
@@ -309,10 +326,20 @@ def _infer_active_repo_root(
             res = _resolve_main_repo_root(cand, timeout=timeout)
             if res:
                 return res
-    for wt_k in (state.get("tracked_worktrees") or {}).keys():
+            res_c = _main_repo_from_common_dir(str((wt_v or {}).get("common_dir") or ""), timeout=timeout)
+            if res_c:
+                return res_c
+        for repo_k in (seal.get("reviewed_rel_hashes_by_repo") or {}).keys():
+            res_c = _main_repo_from_common_dir(str(repo_k), timeout=timeout)
+            if res_c:
+                return res_c
+    for wt_k, wt_v in (state.get("tracked_worktrees") or {}).items():
         res = _resolve_main_repo_root(str(wt_k), timeout=timeout)
         if res:
             return res
+        res_c = _main_repo_from_common_dir(str((wt_v or {}).get("common_dir") or ""), timeout=timeout)
+        if res_c:
+            return res_c
     repo_cache: dict[str, str] = {}
     edit_candidates = list((state.get("tool_edits") or {}).keys()) + list((scan or {}).get("edit_paths") or [])
     for p in edit_candidates:
