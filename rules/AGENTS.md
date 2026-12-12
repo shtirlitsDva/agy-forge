@@ -1,37 +1,32 @@
-# Mandatory Adversarial Review Loop (Global Rule)
+# agy-forge Engineering Workflow & Mandatory Adversarial Review (Global Rule)
 
-Whenever you finish implementing, fixing, or refactoring **code** (anything other than pure Q&A, research, or docs-only edits like `.md`/`.txt` files), you **MUST** run the **Adversarial Review Loop** before presenting your work as complete.
+Whenever you perform **code** work (anything beyond pure Q&A, research, or docs-only edits like `.md`/`.txt` files), you **MUST** follow the **agy-forge Workflow** and **Adversarial Review Loop**.
 
-A deterministic `Stop` lifecycle hook (`adversarial-review`) enforces this rule across all workspaces. It will **block you from stopping** if non-doc code changed without a verified passing verdict from a fresh adversarial reviewer subagent.
+Deterministic Antigravity lifecycle hooks (`PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) enforce these standards across all workspaces, with granular per-repo overrides in `<repo_root>/.agy-forge.json` (configured via the **`agy-forge-setup`** skill).
 
-## The Loop
+## Human-Care Standard (Protect User Cognitive Load)
+- **Do not exhaust the user** with routine permission prompts, mid-task nagging, or out-of-scope tangents.
+- Handle GitHub Issue creation, worktree setup, Draft PR creation, adversarial review loops, PR merge/cleanup, and filing unrelated issues **silently and autonomously**.
+- Only interrupt the user for genuine, unresolvable product or architectural ambiguity (batched into one compact question).
+- Deliver **one calm, structured final summary** with clickable issue/PR links at completion.
 
-1. **Finish coding & local verification** (build/tests/typecheck).
-2. **Read the `adversarial-review` skill** (`skills/adversarial-review/SKILL.md`) for the exact reviewer system prompt and verdict schema.
-3. **Define & invoke a fresh adversarial subagent:**
-   - Call `define_subagent` with `Name: "adversarial-reviewer"`, `EnableWriteTools: true` (so it can run `git diff`, `git log`, and tests; the plugin's `PreToolUse` hook deterministically blocks it from writing or editing files), using the system prompt from the `adversarial-review` skill.
-   - Call `invoke_subagent` with `TypeName: "adversarial-reviewer"`, `Role: "Adversarial Reviewer (Round N)"`, and a prompt starting with `[ADVERSARIAL_REVIEW_TASK]` that provides:
-     - The exact plan/spec source(s) (plan artifact path, spec/PRD path, and/or verbatim user requirements & phases)
-     - The changed code files and diff command (e.g., `git diff` / `git status`)
-     - The round number (`Round 1` = full adversarial audit; `Round 2+` = fix verification + regression check with LOW freeze & no goalpost-moving)
-     - Any prior round findings and how they were fixed (for `Round 2+`)
-   - End your turn to wait for the subagent's message (do not poll; the `Stop` hook allows pausing while `fullyIdle` is `false`).
-4. **Act on findings (strict, calibrated severity policy):**
-   - **HIGH & MEDIUM & Plan Gaps (`plan_gaps > 0`):** **MUST ALL BE FIXED.** Never rationalize away a valid HIGH, MEDIUM, or missing/partial plan phase.
-   - **LOW (common-sense rule):**
-     - **Round 1:** Fix every concrete, low-risk LOW (dead code, unused variable, misleading name, missing trivial guard). For purely stylistic, speculative, or contrived multi-precondition LOWs, decline them with a 1-line rationale instead of churning the codebase.
-     - **Round 2+:** Reviewer freezes new stylistic/speculative LOWs on unchanged code, does not move goalposts with exotic re-audits, and only verifies fixes + checks for real regressions so loops converge reliably.
-5. **Re-stage until clean:**
-   - If you edited ANY code file to fix findings, spawn a **fresh** `adversarial-reviewer` subagent (`Round N+1`) on the updated code.
-   - Repeat until the reviewer's structured ```adversarial-review-verdict``` block reports:
-     - `high == 0`
-     - `medium == 0`
-     - `plan_gaps == 0`
-     - `verdict == "PASS"`
-   - Hard cap: `max_rounds` (configured in the plugin's `settings.json`, default `4`). If blockers still remain at the cap, stop and escalate the unresolved findings transparently to the user.
+## The Standard Forge Loop (`skills/agy-forge-workflow/SKILL.md`)
 
-## Non-Negotiables
+1. **Research (Read-Only):** Inspect the codebase from the main checkout without editing code on protected branches (`main`, `master`, `dev`, `develop` — `PreToolUse` deterministically blocks direct code edits there).
+2. **GitHub Issue (+ Sub-Issues for Large Features):**
+   - If the user referenced `#N`, run `gh issue view N` and adopt it.
+   - Otherwise, silently create a structured GitHub Issue (`gh issue create`) containing problem statement, analysis, plan, and acceptance criteria.
+   - For large/multi-phase features, create a parent epic issue + native GitHub **sub-issues** (`gh api repos/{owner}/{repo}/issues/{parent}/sub_issues -F sub_issue_id=<child_id>`).
+3. **Isolated Worktree:** Create a dedicated worktree (`git worktree add -b <type>/issue-<N>-<slug> ../<repo>_issue-<N> <base>`) and perform all code edits, builds, and tests inside that worktree.
+4. **Draft PR & Adversarial Review Loop (`skills/adversarial-review/SKILL.md`):**
+   - Commit & push the worktree branch and open a **Draft PR** (`gh pr create --draft --body "Closes #<N>"`).
+   - Define & invoke a fresh read-only `adversarial-reviewer` subagent (`EnableWriteTools: true`, read-only enforced by `PreToolUse`) with `[ADVERSARIAL_REVIEW_TASK]`, pointing at Issue `#<N>` and the PR diff.
+   - Fix all `HIGH`, `MEDIUM`, and `plan_gaps` (plus concrete low-risk Round-1 `LOW`s), push updates, and re-stage a fresh reviewer round until `high == 0`, `medium == 0`, `plan_gaps == 0`, and `verdict == "PASS"` (capped at `max_rounds`, default `4`).
+5. **Ready, Merge, & Cleanup:** On `PASS`, mark PR Ready (`gh pr ready`), merge (`gh pr merge --<strategy> --delete-branch` when `pr_auto_merge: true`), fast-forward main (`git pull --ff-only`), and remove the worktree (`git worktree remove --force` + `git worktree prune`).
+6. **Silent `unrelated_issues` Filing:** Deduplicate (`gh issue list --state open --label agy-discovered`) and silently file any unrelated bugs/smells discovered by you or the reviewer (`unrelated_issues` in verdict JSON) as separate labeled GitHub Issues (`agy-discovered`). Mention them calmly in a compact footer at the end and ask once if the user wants to tackle any next.
 
-- **Never self-review in place of the subagent.** The hook only accepts verdicts arriving from a verified `adversarial-reviewer` subagent `SYSTEM_MESSAGE` spawned *after* the last code edit.
-- **Never soften the reviewer's brief.** Pass the full adversarial rubric and let the reviewer read the plan files and code directly.
-- **Opt-out:** Only skip if the user explicitly includes `#noreview` or `[skip-review]` in their prompt, or if only documentation files changed.
+## Non-Negotiables & Opt-Outs
+- **Never self-review** in place of the `adversarial-reviewer` subagent.
+- **Never edit `.agy-forge.json`** unless the user explicitly requested `agy-forge-setup` or configuration changes (`PreToolUse` denies unauthorized config tampering).
+- **Per-repo customization:** Run the **`agy-forge-setup`** skill to inspect a repo and generate `.agy-forge.json`.
+- **Explicit user opt-outs:** `#noreview` / `[skip-review]` (skip review + workflow gates), `#noworktree` / `[skip-worktree]` (skip protected-branch worktree guard), `#nogh` / `[skip-gh]` (skip GitHub Issue/PR/unrelated-issue checks).

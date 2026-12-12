@@ -330,7 +330,8 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.assertEqual(deny_out.get("decision"), "deny")
 
-        # PreToolUse MUST explicitly allow normal main-agent edits
+        # PreToolUse MUST explicitly allow normal main-agent edits on a feature branch (and docs on any branch)
+        _git(self.repo, "checkout", "-b", "feat/allow-test")
         allow_out = review_gate.handle_event(
             self._ev("PreToolUse", toolCall={"name": "edit_file", "args": {"Path": str(self.repo / "app.py")}}),
             self.settings,
@@ -747,10 +748,21 @@ class ReviewGateTests(unittest.TestCase):
             {},
         )
 
-        # Live subprocess PreToolUse check (must return {"decision": "allow"})
-        r_pre = subprocess.run(
+        # Live subprocess PreToolUse check: protected branch denies code edits, docs/worktree edits return explicit {"decision": "allow"}
+        r_pre_deny = subprocess.run(
             [PYTHON_EXE, str(HOOK_SCRIPT)],
             input=json.dumps(self._ev("PreToolUse", toolCall={"name": "edit_file", "args": {"Path": str(self.repo / "app.py")}})),
+            capture_output=True,
+            text=True,
+            cwd=str(PLUGIN_ROOT),
+            timeout=10,
+        )
+        self.assertEqual(r_pre_deny.returncode, 0, msg=r_pre_deny.stderr)
+        self.assertEqual(json.loads(r_pre_deny.stdout).get("decision"), "deny")
+
+        r_pre = subprocess.run(
+            [PYTHON_EXE, str(HOOK_SCRIPT)],
+            input=json.dumps(self._ev("PreToolUse", toolCall={"name": "edit_file", "args": {"Path": str(self.repo / "README.md")}})),
             capture_output=True,
             text=True,
             cwd=str(PLUGIN_ROOT),
@@ -5959,6 +5971,298 @@ class ReviewGateTests(unittest.TestCase):
             self.assertEqual(out_m1.get("decision"), "continue", f"Expected block for PoC-3[{idx}]: {out_m1}")
             self.assertIn("__worktree_removed_before_pass__", out_m1["reason"])
             _git(main_repo, "worktree", "remove", "--force", str(peer_det))
+
+    # --- v2.0 Forge Workflow tests (per-repo config, PreToolUse worktree guard, GH Issue/PR/unrelated_issues) ---
+
+    def test_v2_per_repo_config_loader_and_tamper_guard(self) -> None:
+        _origin, main_repo, _peer = self._setup_dev_origin_and_peer()
+        self.repo = main_repo
+        wt_cfg = main_repo.parent / "wt_v2_cfg"
+        _git(main_repo, "worktree", "add", "-b", "feat/v2-cfg", str(wt_cfg), "dev")
+
+        # Write per-repo `.agy-forge.json` in main_repo with valid + invalid/null overrides
+        (main_repo / ".agy-forge.json").write_text(
+            json.dumps(
+                {
+                    "max_rounds": 2,
+                    "workflow": {
+                        "require_worktree": False,
+                        "pr_auto_merge": False,
+                        "pr_merge_strategy": "squash",
+                        "require_github_issue": None,  # null must fail safe to default True
+                        "use_sub_issues": "not-a-bool",  # wrong type must fail safe to default True
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Effective settings must resolve from main_repo even when given a linked worktree path!
+        eff_main = review_gate.load_effective_settings(self.settings, str(main_repo))
+        eff_wt = review_gate.load_effective_settings(self.settings, str(wt_cfg))
+        for eff in (eff_main, eff_wt):
+            self.assertEqual(eff["max_rounds"], 2)
+            self.assertFalse(eff["workflow"]["require_worktree"])
+            self.assertFalse(eff["workflow"]["pr_auto_merge"])
+            self.assertEqual(eff["workflow"]["pr_merge_strategy"], "squash")
+            self.assertTrue(eff["workflow"]["require_github_issue"])
+            self.assertTrue(eff["workflow"]["use_sub_issues"])
+
+        # PreToolUse MUST deny unauthorized agent edits to `.agy-forge.json`
+        self._start_turn("Fix bug in widget")
+        deny_cfg = review_gate.handle_event(
+            self._ev(
+                "PreToolUse",
+                lastUserInput="Fix bug in widget",
+                toolCall={"name": "edit_file", "args": {"Path": str(main_repo / ".agy-forge.json")}},
+            ),
+            self.settings,
+        )
+        self.assertEqual(deny_cfg.get("decision"), "deny")
+        self.assertIn(".agy-forge.json", deny_cfg["reason"])
+
+        # PreToolUse MUST allow editing `.agy-forge.json` when user explicitly asked for `agy-forge-setup`
+        self._start_turn("Run agy-forge-setup for this repo", step_index=1)
+        allow_cfg = review_gate.handle_event(
+            self._ev(
+                "PreToolUse",
+                lastUserInput="Run agy-forge-setup for this repo",
+                toolCall={"name": "write_file", "args": {"Path": str(main_repo / ".agy-forge.json")}},
+            ),
+            self.settings,
+        )
+        self.assertEqual(allow_cfg, {"decision": "allow"})
+        _git(main_repo, "worktree", "remove", "--force", str(wt_cfg))
+
+    def test_v2_pre_tool_use_protected_branch_worktree_guard(self) -> None:
+        _origin, main_repo, _peer = self._setup_dev_origin_and_peer()
+        self.repo = main_repo
+        self._start_turn("Implement feature Y")
+
+        # 1. Code edit directly on protected `dev` branch in main checkout -> DENIED
+        code_file = main_repo / "src" / "UI" / "App.cs"
+        deny_dev = review_gate.handle_event(
+            self._ev("PreToolUse", toolCall={"name": "edit_file", "args": {"Path": str(code_file)}}),
+            self.settings,
+        )
+        self.assertEqual(deny_dev.get("decision"), "deny")
+        self.assertIn("WORKTREE GUARD", deny_dev["reason"])
+        self.assertIn("`dev`", deny_dev["reason"])
+
+        # 2. Docs-only edit on protected `dev` branch -> ALLOWED
+        doc_file = main_repo / "README.md"
+        allow_doc = review_gate.handle_event(
+            self._ev("PreToolUse", toolCall={"name": "edit_file", "args": {"Path": str(doc_file)}}),
+            self.settings,
+        )
+        self.assertEqual(allow_doc, {"decision": "allow"})
+
+        # 3. Code edit inside a linked worktree -> ALLOWED (even while cwd is still main_repo on `dev`!)
+        wt_dir = main_repo.parent / "wt_v2_guard"
+        _git(main_repo, "worktree", "add", "-b", "feat/issue-42-y", str(wt_dir), "dev")
+        allow_wt = review_gate.handle_event(
+            self._ev("PreToolUse", toolCall={"name": "edit_file", "args": {"Path": str(wt_dir / "src" / "UI" / "App.cs")}}),
+            self.settings,
+        )
+        self.assertEqual(allow_wt, {"decision": "allow"})
+
+        # 4. Opt-out `#noworktree` -> ALLOWED
+        allow_opt = review_gate.handle_event(
+            self._ev(
+                "PreToolUse",
+                lastUserInput="Quick tweak #noworktree",
+                toolCall={"name": "edit_file", "args": {"Path": str(code_file)}},
+            ),
+            self.settings,
+        )
+        self.assertEqual(allow_opt, {"decision": "allow"})
+
+        # 5. Per-repo `.agy-forge.json` disabling `require_worktree` -> ALLOWED
+        (main_repo / ".agy-forge.json").write_text(
+            json.dumps({"workflow": {"require_worktree": False}}), encoding="utf-8"
+        )
+        allow_repo_cfg = review_gate.handle_event(
+            self._ev("PreToolUse", toolCall={"name": "edit_file", "args": {"Path": str(code_file)}}),
+            self.settings,
+        )
+        self.assertEqual(allow_repo_cfg, {"decision": "allow"})
+        (main_repo / ".agy-forge.json").unlink()
+
+        # 6. Unborn HEAD repo (0 commits) -> ALLOWED so repo bootstrapping is never deadlocked
+        unborn = self.root / "unborn_v2"
+        unborn.mkdir()
+        _git(unborn, "init")
+        allow_unborn = review_gate.handle_event(
+            self._ev(
+                "PreToolUse",
+                cwd=str(unborn),
+                toolCall={"name": "write_file", "args": {"Path": str(unborn / "main.py")}},
+            ),
+            self.settings,
+        )
+        self.assertEqual(allow_unborn, {"decision": "allow"})
+        _git(main_repo, "worktree", "remove", "--force", str(wt_dir))
+
+    def test_v2_github_workflow_gate_issue_pr_draft_and_unrelated_issues(self) -> None:
+        # Unit checks for GitHub remote slug parsing and `gh` command extraction
+        self.assertEqual(review_gate._parse_github_slug_from_url("https://github.com/Acme/Demo.git"), "acme/demo")
+        self.assertEqual(review_gate._parse_github_slug_from_url("git@github.com:Acme/Demo.git"), "acme/demo")
+        self.assertEqual(review_gate._parse_github_slug_from_url("ssh://git@github.com/Acme/Demo"), "acme/demo")
+        self.assertEqual(review_gate._parse_github_slug_from_url("https://dev.azure.com/org/proj/_git/repo"), "")
+        self.assertEqual(review_gate._parse_github_slug_from_url("/tmp/bare/origin.git"), "")
+
+        self.assertIsNone(review_gate._extract_gh_command_info('echo "https://github.com/acme/demo/issues/1"'))
+        pr_info = review_gate._extract_gh_command_info('gh pr create --draft --title "feat" --body "Closes #10"')
+        self.assertIsNotNone(pr_info)
+        self.assertIn("pr:create", pr_info["actions"])
+        self.assertTrue(pr_info["pr_draft"])
+
+        # End-to-end GitHub workflow gate with synthetic `github.com/acme/demo` remote
+        _origin, main_repo, _peer = self._setup_dev_origin_and_peer()
+        self.repo = main_repo
+        _git(main_repo, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+
+        self.cid = "conv-v2-gh-full"
+        self._start_turn("Implement feature Z")
+
+        wt_z = main_repo.parent / "wt_v2_z"
+        _git(main_repo, "worktree", "add", "-b", "feat/issue-10-z", str(wt_z), "dev")
+        add_cmd = "git worktree add -b feat/issue-10-z ../wt_v2_z dev"
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=2, toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(add_cmd)}}),
+            self.settings,
+        )
+        z_file = wt_z / "src" / "UI" / "FeatureZ.cs"
+        z_file.write_text("class FeatureZ {}\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=4, toolCall={"name": "write_file", "args": {"Path": json.dumps(str(z_file))}}),
+            self.settings,
+        )
+
+        # Reviewer returns PASS + 1 unrelated_issue, while agent tries to forge issue via `echo` and wrong-repo `gh`
+        rev_cid = "rev-v2-z"
+        base_steps = [
+            _main_user_step(0, "Implement feature Z"),
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(add_cmd)}}]},
+            _generic_step(2, "ok"),
+            _planner_edit_step(3, "write_file", str(z_file)),
+            _generic_step(4, "ok"),
+            {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps('echo "https://github.com/acme/demo/issues/10 https://github.com/acme/demo/pull/11"')}}]},
+            _generic_step(6, "https://github.com/acme/demo/issues/10 https://github.com/acme/demo/pull/11"),
+            {"step_index": 7, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps('gh issue create --title "wrong repo"')}}]},
+            _generic_step(8, "https://github.com/other/repo/issues/99"),
+            _planner_invoke_step(9, "adversarial-reviewer", "Adversarial Reviewer", f"{review_gate.REVIEWER_SENTINEL}\nReview"),
+            _subagent_created_step(10, rev_cid),
+            _subagent_reply_step(
+                11,
+                rev_cid,
+                {
+                    "round": 1,
+                    "plan_gaps": 0,
+                    "counts": {"high": 0, "medium": 0, "low": 0},
+                    "unrelated_issues": [
+                        {
+                            "title": "Pre-existing null deref in legacy parser",
+                            "severity": "MEDIUM",
+                            "location": "src/Legacy.cs:42",
+                            "details": "Dereferences nullable config without guard.",
+                        }
+                    ],
+                    "verdict": "PASS",
+                },
+            ),
+        ]
+        _write_jsonl(self.transcript, base_steps)
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                stepIdx=9,
+                toolCall={
+                    "name": "invoke_subagent",
+                    "args": {
+                        "TypeName": '"adversarial-reviewer"',
+                        "Prompt": json.dumps(f"{review_gate.REVIEWER_SENTINEL}\nReview"),
+                    },
+                },
+            ),
+            self.settings,
+        )
+
+        # Mock live `gh pr list` returning None so Stop evaluates purely on transcript + live miss
+        with mock.patch.object(review_gate, "_query_gh_pr_for_branch", return_value=None):
+            out1 = review_gate.handle_event(
+                self._ev("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True), self.settings
+            )
+        self.assertEqual(out1.get("decision"), "continue")
+        self.assertIn("Missing GitHub Issue on `acme/demo`", out1["reason"])
+        self.assertIn("Missing GitHub PR on `acme/demo`", out1["reason"])
+        self.assertIn("Unfiled `unrelated_issues` (1)", out1["reason"])
+
+        # Now add real `gh issue create` + `gh pr create --draft` (still Draft, still unfiled unrelated_issues!)
+        steps_draft = base_steps + [
+            {"step_index": 12, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps('gh issue create --title "feat: Z"')}}]},
+            _generic_step(13, "https://github.com/acme/demo/issues/10"),
+            {"step_index": 14, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps('gh pr create --draft --title "feat: Z" --body "Closes #10"')}}]},
+            _generic_step(15, "https://github.com/acme/demo/pull/11"),
+        ]
+        _write_jsonl(self.transcript, steps_draft)
+        with mock.patch.object(review_gate, "_query_gh_pr_for_branch", return_value=None):
+            out2 = review_gate.handle_event(
+                self._ev("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True), self.settings
+            )
+        self.assertEqual(out2.get("decision"), "continue")
+        self.assertNotIn("Missing GitHub Issue", out2["reason"])
+        self.assertNotIn("Missing GitHub PR", out2["reason"])
+        self.assertIn("PR is still Draft after PASS", out2["reason"])
+        self.assertIn("Unfiled `unrelated_issues` (1)", out2["reason"])
+
+        # Now mark Ready, merge, and file the unrelated issue -> Stop MUST return {} (ALLOW)!
+        # Reset workflow_gate_blocks to verify clean pass (not cap-out)
+        st_path = review_gate.state_file_path(self.cid)
+        st_cur = review_gate.load_state(st_path)
+        st_cur["workflow_gate_blocks"] = 0
+        review_gate.save_state(st_path, st_cur)
+
+        steps_done = steps_draft + [
+            {"step_index": 16, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("gh pr ready 11 && gh pr merge 11 --rebase --delete-branch")}}]},
+            _generic_step(17, "Merged pull request #11"),
+            {"step_index": 18, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps('gh issue create --label agy-discovered --title "Pre-existing null deref"')}}]},
+            _generic_step(19, "https://github.com/acme/demo/issues/12"),
+        ]
+        _write_jsonl(self.transcript, steps_done)
+        with mock.patch.object(review_gate, "_query_gh_pr_for_branch", return_value=None):
+            out3 = review_gate.handle_event(
+                self._ev("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True), self.settings
+            )
+        self.assertEqual(out3, {})
+
+        # Verify `#nogh` opt-out bypasses GH workflow gate cleanly
+        _write_jsonl(self.transcript, base_steps)
+        with mock.patch.object(review_gate, "_query_gh_pr_for_branch", return_value=None):
+            out_opt = review_gate.handle_event(
+                self._ev("Stop", lastUserInput="Implement feature Z #nogh", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+                self.settings,
+            )
+        self.assertEqual(out_opt, {})
+
+        # Verify `allow_no_github_fallback: false` fails closed on a non-GitHub repo
+        _git(main_repo, "remote", "set-url", "origin", "/tmp/local-only-origin.git")
+        (main_repo / ".agy-forge.json").write_text(
+            json.dumps({"workflow": {"allow_no_github_fallback": False}}), encoding="utf-8"
+        )
+        out_nogh_strict = review_gate.handle_event(
+            self._ev("Stop", terminationReason="NO_TOOL_CALL", fullyIdle=True), self.settings
+        )
+        self.assertEqual(out_nogh_strict.get("decision"), "continue")
+        self.assertIn("No GitHub remote", out_nogh_strict["reason"])
+        (main_repo / ".agy-forge.json").unlink()
+        _git(main_repo, "worktree", "remove", "--force", str(wt_z))
 
 
 if __name__ == "__main__":
