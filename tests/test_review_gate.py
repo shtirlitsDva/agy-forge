@@ -6502,6 +6502,419 @@ class ReviewGateTests(unittest.TestCase):
         self.assertEqual(out_removed_wt.get("decision"), "continue")
         self.assertIn("Unfiled `unrelated_issues` (1)", out_removed_wt["reason"])
 
+    def test_v21_glob_matching_and_scope_level_resolution(self) -> None:
+        # Glob matching edge cases: root & nested `**/*.cs`, `native/**`, `**/CMakeLists.txt`, basename `*.vcxproj`
+        self.assertTrue(review_gate._path_matches_glob("Program.cs", "**/*.cs"))
+        self.assertTrue(review_gate._path_matches_glob("src/App/Program.cs", "**/*.cs"))
+        self.assertTrue(review_gate._path_matches_glob("src/App/PROGRAM.CS", "*.cs"))
+        self.assertTrue(review_gate._path_matches_glob("native/core/Engine.cpp", "native/**"))
+        self.assertTrue(review_gate._path_matches_glob("CMakeLists.txt", "**/CMakeLists.txt"))
+        self.assertTrue(review_gate._path_matches_glob("native/sub/CMakeLists.txt", "**/CMakeLists.txt"))
+        self.assertTrue(review_gate._path_matches_glob("native/App.vcxproj", "*.vcxproj"))
+        self.assertFalse(review_gate._path_matches_glob("src/App/Program.cs", "native/**"))
+        self.assertFalse(review_gate._path_matches_glob("src/App/Program.cpp", "**/*.cs"))
+
+        polyglot_cfg = {
+            "enabled": True,
+            "level": "strict",
+            "scopes": [
+                {
+                    "name": "cpp",
+                    "paths": ["native/**", "**/*.cpp", "**/*.h", "*.vcxproj"],
+                    "level": "strict",
+                },
+                {
+                    "name": "dotnet",
+                    "paths": ["**/*.cs", "**/*.csproj"],
+                    "level": "free",
+                },
+                {
+                    "name": "tools",
+                    "paths": ["scripts/**/*.py"],
+                    "level": "user_mandated",
+                },
+            ],
+        }
+        eff = review_gate._merge_typed_settings(review_gate.DEFAULT_SETTINGS, polyglot_cfg)
+
+        # Single-scope resolution
+        p_cs = review_gate._resolve_effective_policy_for_files(eff, ["src/App.cs"])
+        self.assertEqual(p_cs["level"], "free")
+        self.assertFalse(p_cs["require_review"])
+        self.assertFalse(p_cs["workflow"]["require_worktree"])
+        self.assertFalse(p_cs["workflow"]["require_github_pr"])
+
+        p_py = review_gate._resolve_effective_policy_for_files(eff, ["scripts/gen.py"])
+        self.assertEqual(p_py["level"], "user_mandated")
+        self.assertFalse(p_py["require_review"])
+        self.assertFalse(p_py["workflow"]["require_worktree"])
+
+        # Prompt escalations (`#review`, `#strict`, `#worktree`)
+        p_py_rev = review_gate._resolve_effective_policy_for_files(eff, ["scripts/gen.py"], user_text="Please run #review")
+        self.assertTrue(p_py_rev["require_review"])
+        self.assertFalse(p_py_rev["workflow"]["require_worktree"])
+
+        p_cs_strict = review_gate._resolve_effective_policy_for_files(eff, ["src/App.cs"], user_text="Fix this #strict")
+        self.assertEqual(p_cs_strict["level"], "strict")
+        self.assertTrue(p_cs_strict["require_review"])
+        self.assertTrue(p_cs_strict["workflow"]["require_worktree"])
+
+        # Mixed-scope: most restrictive (`strict`) wins!
+        p_mixed = review_gate._resolve_effective_policy_for_files(eff, ["src/App.cs", "native/Engine.cpp"])
+        self.assertEqual(p_mixed["level"], "strict")
+        self.assertTrue(p_mixed["require_review"])
+        self.assertTrue(p_mixed["workflow"]["require_worktree"])
+
+        # Worktree-prefixed absolute paths still match repo-relative globs (`native/**`)
+        wt_root = str(self.root / "repo_issue-99")
+        p_wt = review_gate._resolve_effective_policy_for_files(
+            eff,
+            [f"{review_gate._norm_posix(wt_root)}/native/Engine.cpp"],
+            repo_root=str(self.repo),
+            worktree_roots=[wt_root],
+        )
+        self.assertEqual(p_wt["level"], "strict")
+        self.assertEqual([sc["name"] for sc, _ in p_wt["matched_scopes"]], ["cpp"])
+
+        # PreToolUse(write_file) on protected branch `dev`: cpp strict DENIED, dotnet free ALLOWED, `#strict` DENIED!
+        _origin, main_repo, _peer = self._setup_dev_origin_and_peer()
+        (main_repo / ".agy-forge.json").write_text(json.dumps(polyglot_cfg), encoding="utf-8")
+        self.repo = main_repo
+
+        pre_cpp = review_gate.handle_event(
+            self._ev(
+                "PreToolUse",
+                cwd=str(main_repo),
+                lastUserInput="Edit native engine",
+                toolCall={"name": "edit_file", "args": {"Path": json.dumps(str(main_repo / "native" / "Engine.cpp"))}},
+            ),
+            self.settings,
+        )
+        self.assertEqual(pre_cpp.get("decision"), "deny")
+        self.assertIn("WORKTREE GUARD", pre_cpp.get("reason", ""))
+
+        pre_cs = review_gate.handle_event(
+            self._ev(
+                "PreToolUse",
+                cwd=str(main_repo),
+                lastUserInput="Edit C# file",
+                toolCall={"name": "edit_file", "args": {"Path": json.dumps(str(main_repo / "src" / "UI" / "Profile.cs"))}},
+            ),
+            self.settings,
+        )
+        self.assertEqual(pre_cs.get("decision"), "allow")
+
+        pre_cs_strict = review_gate.handle_event(
+            self._ev(
+                "PreToolUse",
+                cwd=str(main_repo),
+                lastUserInput="Edit C# file #strict",
+                toolCall={"name": "edit_file", "args": {"Path": json.dumps(str(main_repo / "src" / "UI" / "Profile.cs"))}},
+            ),
+            self.settings,
+        )
+        self.assertEqual(pre_cs_strict.get("decision"), "deny")
+
+    def test_v21_pretool_run_command_granular_build_guard(self) -> None:
+        _origin, main_repo, _peer = self._setup_dev_origin_and_peer()
+        self.repo = main_repo
+        polyglot_cfg = {
+            "enabled": True,
+            "level": "strict",
+            "scopes": [
+                {
+                    "name": "cpp",
+                    "paths": ["**/*.cpp", "**/*.vcxproj"],
+                    "level": "strict",
+                    "build": {
+                        "mode": "strict",
+                        "required": True,
+                        "blocked_local_commands": ["msbuild", "cmake --build", "devenv"],
+                        "mcp_tools": ["compile_check", "request_build"],
+                        "instructions": "Submit C++ builds via build-queue MCP.",
+                    },
+                },
+                {
+                    "name": "dotnet",
+                    "paths": ["**/*.cs", "**/*.csproj"],
+                    "level": "free",
+                    "build": {
+                        "mode": "free",
+                        "required": True,
+                        "allowed_local_commands": ["dotnet build", "dotnet test"],
+                        "allowed_local_patterns": [r"msbuild.*\.csproj"],
+                        "mcp_tools": ["compile_check", "request_build"],
+                    },
+                },
+                {
+                    "name": "rust",
+                    "paths": ["**/*.rs"],
+                    "level": "user_mandated",
+                    "build": {
+                        "mode": "user_mandated",
+                        "blocked_local_commands": ["cargo build"],
+                        "mcp_tools": ["compile_check"],
+                    },
+                },
+            ],
+        }
+        (main_repo / ".agy-forge.json").write_text(json.dumps(polyglot_cfg), encoding="utf-8")
+
+        def _pre_cmd(cmd: str, prompt: str = "Fix bug", cwd_override: str | None = None) -> dict:
+            return review_gate.handle_event(
+                self._ev(
+                    "PreToolUse",
+                    cwd=cwd_override or str(main_repo),
+                    lastUserInput=prompt,
+                    toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(cmd)}},
+                ),
+                self.settings,
+            )
+
+        # Blocked C++ local builds (direct, flag-based, and wrapped inside pwsh -Command)
+        for bad_cmd in (
+            "msbuild Native.vcxproj /p:Configuration=Release",
+            "cmake --build out/build --config Release",
+            'pwsh -Command "msbuild Native.vcxproj"',
+        ):
+            res = _pre_cmd(bad_cmd)
+            self.assertEqual(res.get("decision"), "deny", bad_cmd)
+            self.assertIn("BUILD GUARD", res.get("reason", ""))
+            self.assertIn("compile_check", res.get("reason", ""))
+            self.assertIn("Submit C++ builds via build-queue MCP.", res.get("reason", ""))
+
+        # Allowed manual .NET builds, `.csproj` carve-out, and read-only/git commands mentioning `msbuild`!
+        for ok_cmd in (
+            "dotnet build src/App.csproj",
+            "dotnet test",
+            "msbuild src/App.csproj /t:Build",
+            'git commit -m "block msbuild locally"',
+            'rg "msbuild" src/',
+        ):
+            res = _pre_cmd(ok_cmd)
+            self.assertEqual(res.get("decision"), "allow", ok_cmd)
+
+        # `user_mandated` build mode: denied by default, allowed when user mandates local build!
+        self.assertEqual(_pre_cmd("cargo build --release", prompt="Fix rust").get("decision"), "deny")
+        self.assertEqual(_pre_cmd("cargo build --release", prompt="Fix rust and build locally").get("decision"), "allow")
+        self.assertEqual(_pre_cmd("cargo build --release", prompt="Fix rust #localbuild").get("decision"), "allow")
+
+        # `#nobuild` opt-out permits even strict blocked commands
+        self.assertEqual(_pre_cmd("msbuild Native.vcxproj", prompt="Emergency #nobuild").get("decision"), "allow")
+
+        # Non-git parent cwd infers repo from command path argument!
+        res_parent = _pre_cmd(f'msbuild "{main_repo / "Native.vcxproj"}"', cwd_override=str(self.root))
+        self.assertEqual(res_parent.get("decision"), "deny")
+
+        # Live subprocess PreToolUse(run_command) contract check
+        hook_script = Path(review_gate.__file__).resolve()
+        sub_allow = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=json.dumps(
+                self._ev(
+                    "PreToolUse",
+                    cwd=str(main_repo),
+                    lastUserInput="Build dotnet",
+                    toolCall={"name": "run_command", "args": {"CommandLine": json.dumps("dotnet build")}},
+                )
+            ),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(sub_allow.stdout).get("decision"), "allow")
+
+        sub_deny = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=json.dumps(
+                self._ev(
+                    "PreToolUse",
+                    cwd=str(main_repo),
+                    lastUserInput="Build cpp",
+                    toolCall={"name": "run_command", "args": {"CommandLine": json.dumps("msbuild Native.vcxproj")}},
+                )
+            ),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(sub_deny.stdout).get("decision"), "deny")
+
+    def test_v21_stop_build_check_gate_and_mcp_verification(self) -> None:
+        _origin, main_repo, _peer = self._setup_dev_origin_and_peer()
+        self.repo = main_repo
+        polyglot_cfg = {
+            "enabled": True,
+            "level": "strict",
+            "max_rounds": 3,
+            "workflow": {
+                "require_worktree": False,
+                "require_github_issue": False,
+                "require_github_pr": False,
+                "file_unrelated_issues": False,
+            },
+            "scopes": [
+                {
+                    "name": "cpp",
+                    "paths": ["**/*.cpp", "**/*.h"],
+                    "level": "strict",
+                    "build": {
+                        "mode": "strict",
+                        "required": True,
+                        "blocked_local_commands": ["msbuild"],
+                        "mcp_tools": ["compile_check", "request_build"],
+                        "instructions": "Run C++ compile_check via MCP.",
+                    },
+                },
+                {
+                    "name": "dotnet",
+                    "paths": ["**/*.cs", "**/*.csproj"],
+                    "level": "free",
+                    "build": {
+                        "mode": "free",
+                        "required": True,
+                        "allowed_local_commands": ["dotnet build", "dotnet test"],
+                        "mcp_tools": ["compile_check", "request_build"],
+                        "instructions": "Run `dotnet build` locally OR submit via MCP `compile_check`.",
+                    },
+                },
+            ],
+        }
+        (main_repo / ".agy-forge.json").write_text(json.dumps(polyglot_cfg), encoding="utf-8")
+
+        # Part A: .NET (`level: "free"`, `build.mode: "free"`, `build.required: true`)
+        self.cid = "conv-v21-build-dotnet"
+        self._start_turn("Update Profile.cs")
+        cs_file = main_repo / "src" / "UI" / "Profile.cs"
+        cs_file.write_text("class Profile { int V = 21; }\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=4, toolCall={"name": "edit_file", "args": {"Path": json.dumps(str(cs_file))}}),
+            self.settings,
+        )
+
+        # (1) Pre-edit `dotnet build` (step 1 < edit step 3) + post-edit FAILED `dotnet build` (exit 1)
+        #     + post-edit FAILED MCP `compile_check` (`status: "failed"`) -> MUST STILL BLOCK Stop!
+        steps_cs = [
+            _main_user_step(0, "Update Profile.cs"),
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("dotnet build")}}]},
+            _generic_step(2, "Command exited with code 0.\nBuild succeeded."),
+            _planner_edit_step(3, "edit_file", str(cs_file)),
+            _generic_step(4, "ok"),
+            {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("dotnet build")}}]},
+            _generic_step(6, "Command exited with code 1.\nerror CS1002: ; expected"),
+            {"step_index": 7, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"build-queue"', "ToolName": '"compile_check"'}}]},
+            _generic_step(8, json.dumps({"ok": False, "status": "compile_error", "exit_code": 1})),
+        ]
+        _write_jsonl(self.transcript, steps_cs)
+        out_block = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Update Profile.cs", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            self.settings,
+        )
+        self.assertEqual(out_block.get("decision"), "continue")
+        self.assertIn("BUILD CHECK GATE", out_block["reason"])
+        self.assertIn("dotnet", out_block["reason"])
+        self.assertIn("Run `dotnet build` locally OR submit via MCP `compile_check`.", out_block["reason"])
+
+        # (2) Succeeding `dotnet build` AFTER edit -> Stop ALLOWS (free scope skips adversarial review!)
+        steps_cs_ok = steps_cs + [
+            {"step_index": 9, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("dotnet build")}}]},
+            _generic_step(10, "Command exited with code 0.\nBuild succeeded."),
+        ]
+        _write_jsonl(self.transcript, steps_cs_ok)
+        out_ok_local = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Update Profile.cs", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            self.settings,
+        )
+        self.assertEqual(out_ok_local, {})
+
+        # (3) Succeeding MCP `compile_check` AFTER edit ALSO satisfies `.NET` build gate!
+        steps_cs_mcp = steps_cs + [
+            {"step_index": 9, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"build-queue"', "ToolName": '"compile_check"'}}]},
+            _generic_step(10, json.dumps({"ok": True, "status": "passed", "exit_code": 0})),
+        ]
+        _write_jsonl(self.transcript, steps_cs_mcp)
+        out_ok_mcp = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Update Profile.cs", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            self.settings,
+        )
+        self.assertEqual(out_ok_mcp, {})
+
+        # Part B: C++ (`level: "strict"`, `build.mode: "strict"`, `build.required: true`)
+        self.cid = "conv-v21-build-cpp"
+        self._start_turn("Update Engine.cpp")
+        cpp_file = main_repo / "Engine.cpp"
+        cpp_file.write_text("int main() { return 0; }\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=2, toolCall={"name": "write_file", "args": {"Path": json.dumps(str(cpp_file))}}),
+            self.settings,
+        )
+        # Local `msbuild` does NOT satisfy strict C++ build gate; only MCP `compile_check` does!
+        steps_cpp = [
+            _main_user_step(0, "Update Engine.cpp"),
+            _planner_edit_step(1, "write_file", str(cpp_file)),
+            _generic_step(2, "ok"),
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("msbuild Native.vcxproj")}}]},
+            _generic_step(4, "Command exited with code 0.\nBuild succeeded."),
+        ]
+        _write_jsonl(self.transcript, steps_cpp)
+        out_cpp_blk = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Update Engine.cpp", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            self.settings,
+        )
+        self.assertEqual(out_cpp_blk.get("decision"), "continue")
+        self.assertIn("BUILD CHECK GATE", out_cpp_blk["reason"])
+        self.assertIn("Run C++ compile_check via MCP.", out_cpp_blk["reason"])
+
+        # `#nobuild` bypasses build gate -> proceeds to Adversarial Review Gate (since cpp is strict)!
+        out_cpp_nobuild = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Update Engine.cpp #nobuild", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            self.settings,
+        )
+        self.assertEqual(out_cpp_nobuild.get("decision"), "continue")
+        self.assertIn("ADVERSARIAL REVIEW GATE", out_cpp_nobuild["reason"])
+
+        # After succeeding MCP `compile_check`, build gate passes -> proceeds to Adversarial Review Gate!
+        steps_cpp_ok = steps_cpp + [
+            {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": '"build-queue"', "ToolName": '"compile_check"'}}]},
+            _generic_step(6, json.dumps({"status": "passed", "exit_code": 0})),
+        ]
+        _write_jsonl(self.transcript, steps_cpp_ok)
+        out_cpp_rev = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Update Engine.cpp", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            self.settings,
+        )
+        self.assertEqual(out_cpp_rev.get("decision"), "continue")
+        self.assertIn("ADVERSARIAL REVIEW GATE", out_cpp_rev["reason"])
+
+        # Verify `build_gate_blocks` escalation cap (`max_rounds == 3`) prevents infinite loops
+        self.cid = "conv-v21-build-cap"
+        self._start_turn("Update Profile.cs cap test")
+        cs_file.write_text("class Profile { int V = 99; }\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=2, toolCall={"name": "edit_file", "args": {"Path": json.dumps(str(cs_file))}}),
+            self.settings,
+        )
+        _write_jsonl(self.transcript, [_main_user_step(0, "Update Profile.cs cap test"), _planner_edit_step(1, "edit_file", str(cs_file)), _generic_step(2, "ok")])
+        for _ in range(3):
+            out_b = review_gate.handle_event(
+                self._ev("Stop", lastUserInput="Update Profile.cs cap test", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+                self.settings,
+            )
+            self.assertEqual(out_b.get("decision"), "continue")
+            self.assertIn("BUILD CHECK GATE", out_b["reason"])
+        out_cap = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Update Profile.cs cap test", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            self.settings,
+        )
+        self.assertEqual(out_cap, {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

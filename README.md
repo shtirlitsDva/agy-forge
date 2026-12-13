@@ -27,7 +27,11 @@ flowchart LR
 
 ## What It Enforces
 
-- **Protected-branch worktree guard (`PreToolUse`):** Deterministically denies non-doc code edits directly on protected branches (`main`, `master`, `dev`, `develop`) in the main checkout (`workflow.require_worktree: true`), steering agents into isolated linked worktrees while allowing docs-only edits, unborn HEAD repos, and feature branches.
+- **Allowance levels & per-stack scopes (`strict` | `user_mandated` | `free`):** Configure different strictness levels per path glob in `scopes[]` (e.g., `strict` for native C++, `user_mandated` or `free` for .NET or scripts). When an edit touches multiple scopes, the most restrictive level wins.
+- **Granular per-scope build permissions & compile verification (`PreToolUse` + `Stop`):**
+  - `PreToolUse(run_command)` blocks forbidden local build commands in `strict` scopes (e.g., blocking local `msbuild` / `cmake --build` while allowing manual `dotnet build` / `dotnet test` or `msbuild *.csproj` carve-outs), without falsely blocking `git commit -m "msbuild"` or `rg msbuild`.
+  - `Stop` build-check gate enforces `build.required: true` per modified scope — verifying a passing MCP build tool call (e.g., `compile_check` / `request_build`) and/or permitted local build command succeeded *after* the latest code edit, injecting `build.instructions` so agents never stop silently with compilation errors.
+- **Protected-branch worktree guard (`PreToolUse`):** Deterministically denies non-doc code edits directly on protected branches (`main`, `master`, `dev`, `develop`) in the main checkout (`workflow.require_worktree: true`), honoring per-scope allowance levels while allowing docs-only edits, unborn HEAD repos, and feature branches.
 - **Deterministic adversarial review `Stop` gate:** Blocks turn completion whenever non-doc code changed without a transcript-verified `PASS` verdict (`high == 0`, `medium == 0`, `plan_gaps == 0`) from a fresh read-only `adversarial-reviewer` subagent spawned *after* the last code edit.
 - **Deterministic GitHub workflow `Stop` gate (strict default on GitHub repos):**
   - Verifies a real GitHub Issue on the repo's `owner/repo` (`gh issue create` or `gh issue view` for an existing `#N`).
@@ -72,7 +76,7 @@ agy plugin list
 
 Expected output includes:
 ```text
-- agy-forge (enabled, 2.0.0)
+- agy-forge (enabled, 2.1.0)
     Components: 3 skills, 1 rule, 1 hook
 ```
 
@@ -85,6 +89,7 @@ Global defaults live in `settings.json` (strict by default). To customize any re
 ```json
 {
   "enabled": true,
+  "level": "strict",
   "max_rounds": 4,
   "workflow": {
     "require_worktree": true,
@@ -102,16 +107,55 @@ Global defaults live in `settings.json` (strict by default). To customize any re
     "unrelated_issue_label": "agy-discovered",
     "github_remote": "origin",
     "allow_no_github_fallback": true
-  }
+  },
+  "scopes": [
+    {
+      "name": "cpp",
+      "paths": ["**/*.cpp", "**/*.h", "**/*.vcxproj", "**/CMakeLists.txt"],
+      "level": "strict",
+      "build": {
+        "mode": "strict",
+        "required": true,
+        "blocked_local_commands": ["msbuild", "cmake --build", "devenv"],
+        "mcp_tools": ["compile_check", "request_build"],
+        "instructions": "Never run local C++ builds; submit via build-queue MCP (`compile_check` / `request_build`)."
+      }
+    },
+    {
+      "name": "dotnet",
+      "paths": ["**/*.cs", "**/*.csproj", "**/*.sln"],
+      "level": "user_mandated",
+      "build": {
+        "mode": "free",
+        "required": true,
+        "allowed_local_commands": ["dotnet build", "dotnet test"],
+        "allowed_local_patterns": ["msbuild.*\\.csproj"],
+        "mcp_tools": ["compile_check", "request_build"],
+        "instructions": "Verify .NET compilation before stopping via `dotnet build` / `dotnet test` OR build-queue MCP (`compile_check` / `request_build`)."
+      }
+    }
+  ]
 }
 ```
+
+### Allowance Levels (`level` & `build.mode`)
+
+| Level | Workflow & Review (`level`) | Build Commands & Gate (`build.mode`) |
+| :--- | :--- | :--- |
+| `"strict"` (default) | Worktree guard, adversarial review, and GitHub workflow all enforced. | Blocked local build commands are always denied; `build.required: true` requires configured `mcp_tools` (or explicit `required_commands`). |
+| `"user_mandated"` | Gates off unless explicitly enabled in config or mandated in prompt (`#strict`, `#review`, `#worktree`, `#gh`). | Blocked local build commands denied unless user authorizes (`#localbuild`, `"build locally"`, etc.); `build.required: true` accepts `mcp_tools` (or local builds when authorized). |
+| `"free"` | Gates off unless explicitly overridden (`#strict` / `#review`). | Local build commands allowed; `build.required: true` accepts either `mcp_tools` or configured local build commands. |
 
 ### Configuration Reference
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `enabled` | `true` | Master enable/disable switch (can also be overridden per repo). |
+| `level` | `"strict"` | Top-level allowance level (`"strict"`, `"user_mandated"`, or `"free"`). |
+| `require_review` | `true` | Whether adversarial review Stop gate is active under `"strict"` (or explicitly overridden per scope). |
 | `max_rounds` | `4` | Max review rounds / gate blocks per review cycle before escalating to the user. |
+| `build` | `{mode: "free", required: false, ...}` | Top-level build policy (`mode`, `required`, `blocked_local_commands`, `blocked_local_patterns`, `allowed_local_commands`, `allowed_local_patterns`, `required_commands`, `mcp_tools`, `instructions`). |
+| `scopes` | `[]` | Array of path-glob scopes (`name`, `paths`, optional `level`, `require_review`, `workflow`, `build`). Most restrictive matched scope wins. |
 | `workflow.require_worktree` | `true` | Deny non-doc code edits on protected branches in the main checkout via `PreToolUse`. |
 | `workflow.protected_branches` | `["main", "master", "dev", "develop"]` | Branches protected from direct code edits in the main checkout. |
 | `workflow.base_branch` | `"auto"` | Explicit base branch (also treated as protected) or `"auto"`. |
@@ -128,7 +172,7 @@ Global defaults live in `settings.json` (strict by default). To customize any re
 | `workflow.github_remote` | `"origin"` | Git remote name used to detect the repo's GitHub `owner/repo` slug. |
 | `workflow.allow_no_github_fallback` | `true` | Gracefully skip GitHub checks on non-GitHub / local repos (`false` fails closed). |
 | `doc_extensions` / `doc_basenames` / `code_file_patterns` | See `settings.json` | Exclude pure docs while gating build/dependency `.txt` files (`CMakeLists.txt`, `requirements*.txt`, etc.). |
-| `skip_tokens` | `["#noreview", "[skip-review]"]` | Prompt opt-out tokens (plus `#noworktree` / `[skip-worktree]` and `#nogh` / `[skip-gh]`). |
+| `skip_tokens` | `["#noreview", "[skip-review]"]` | Prompt opt-out tokens (plus `#noworktree`, `#nogh`, `#nobuild`, `#localbuild`, `#strict`, `#review`). |
 
 ## Running the Test Suite
 
