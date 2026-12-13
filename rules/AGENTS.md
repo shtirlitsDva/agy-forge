@@ -25,8 +25,13 @@ Deterministic Antigravity lifecycle hooks (`PreInvocation`, `PreToolUse`, `PostT
 5. **Ready, Merge, & Cleanup:** On `PASS`, mark PR Ready (`gh pr ready`), merge (`gh pr merge --<strategy> --delete-branch` when `pr_auto_merge: true`), fast-forward main (`git pull --ff-only`), and remove the worktree (`git worktree remove --force` + `git worktree prune`).
 6. **Silent `unrelated_issues` Filing:** Deduplicate (`gh issue list --state open --label agy-discovered`) and silently file any unrelated bugs/smells discovered by you or the reviewer (`unrelated_issues` in verdict JSON) as separate labeled GitHub Issues (`agy-discovered`). Mention them calmly in a compact footer at the end and ask once if the user wants to tackle any next.
 
+## Allowance Levels & Granular Per-Scope Build Permissions
+- Repositories may configure `level` (`"strict"` | `"user_mandated"` | `"free"`), per-stack `scopes[]` (path globs), and granular `build` permissions (`build.mode` + `build.required`) in `<repo_root>/.agy-forge.json`.
+- **Never stop with uncompiled changes:** whenever a modified scope sets `build.required: true`, you MUST run and pass the required compile/build verification (via the configured build MCP tool(s) and/or permitted local build command(s)) **after** your latest code edit before stopping.
+- **Respect `build.mode`:** `PreToolUse(run_command)` blocks forbidden local build commands in `"strict"` scopes (and in `"user_mandated"` scopes without explicit user authorization). Follow the scope's `build.instructions` (e.g., use build-queue MCP tools for strict stacks, or permitted manual builds for relaxed stacks).
+
 ## Non-Negotiables & Opt-Outs
 - **Never self-review** in place of the `adversarial-reviewer` subagent.
 - **Never edit `.agy-forge.json`** unless the user explicitly requested `agy-forge-setup` or configuration changes (`PreToolUse` denies unauthorized config tampering).
 - **Per-repo customization:** Run the **`agy-forge-setup`** skill to inspect a repo and generate `.agy-forge.json`.
-- **Explicit user opt-outs:** `#noreview` / `[skip-review]` (skip review + workflow gates), `#noworktree` / `[skip-worktree]` (skip protected-branch worktree guard), `#nogh` / `[skip-gh]` (skip GitHub Issue/PR/unrelated-issue checks).
+- **Explicit user opt-outs & escalations:** `#noreview` / `[skip-review]` (skip review + workflow + build gates), `#noworktree` / `[skip-worktree]` (skip protected-branch worktree guard), `#nogh` / `[skip-gh]` (skip GitHub Issue/PR/unrelated-issue checks), `#nobuild` / `[skip-build]` (skip build guards), `#localbuild` / `[allow-local-build]` (authorize `user_mandated` local builds), `#strict` / `[strict]` (escalate to strict for this turn), `#review` / `[require-review]` (require adversarial review for this turn).

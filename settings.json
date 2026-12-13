@@ -1,5 +1,6 @@
 {
   "enabled": true,
+  "level": "strict",
   "max_rounds": 4,
   "workflow": {
     "require_worktree": true,

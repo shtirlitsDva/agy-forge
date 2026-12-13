@@ -59,10 +59,35 @@ DEFAULT_WORKFLOW_SETTINGS: dict[str, Any] = {
     "allow_no_github_fallback": True,
 }
 
+DEFAULT_BUILD_POLICY: dict[str, Any] = {
+    "mode": "free",
+    "required": False,
+    "blocked_local_commands": [],
+    "blocked_local_patterns": [],
+    "allowed_local_commands": [],
+    "allowed_local_patterns": [],
+    "required_commands": [],
+    "mcp_tools": [],
+    "instructions": "",
+}
+
+VALID_LEVELS: tuple[str, ...] = ("strict", "user_mandated", "free")
+LEVEL_RANK: dict[str, int] = {"free": 0, "user_mandated": 1, "strict": 2}
+GATED_WORKFLOW_KEYS: tuple[str, ...] = (
+    "require_worktree",
+    "require_github_issue",
+    "require_github_pr",
+    "file_unrelated_issues",
+)
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
+    "level": "strict",
+    "require_review": True,
     "max_rounds": 4,
     "workflow": dict(DEFAULT_WORKFLOW_SETTINGS),
+    "build": dict(DEFAULT_BUILD_POLICY),
+    "scopes": [],
     "doc_extensions": [
         ".md",
         ".mdx",
@@ -149,28 +174,182 @@ USER_ISSUE_REF_RE = re.compile(
 )
 
 
+def _normalize_level(val: Any, default: str = "strict") -> str:
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in VALID_LEVELS:
+            return low
+    return default
+
+
+def _normalize_build_policy(raw: Any, base: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Normalize a build policy dict against DEFAULT_BUILD_POLICY or an inherited base policy."""
+    src = base if isinstance(base, dict) else DEFAULT_BUILD_POLICY
+    out: dict[str, Any] = {
+        "mode": _normalize_level(src.get("mode"), "free"),
+        "required": bool(src.get("required", False)),
+        "blocked_local_commands": list(src.get("blocked_local_commands") or []),
+        "blocked_local_patterns": list(src.get("blocked_local_patterns") or []),
+        "allowed_local_commands": list(src.get("allowed_local_commands") or []),
+        "allowed_local_patterns": list(src.get("allowed_local_patterns") or []),
+        "required_commands": list(src.get("required_commands") or []),
+        "mcp_tools": list(src.get("mcp_tools") or []),
+        "instructions": str(src.get("instructions") or "").strip(),
+    }
+    if not isinstance(raw, dict):
+        return out
+    if "mode" in raw and raw["mode"] is not None:
+        out["mode"] = _normalize_level(raw["mode"], out["mode"])
+    if isinstance(raw.get("required"), bool):
+        out["required"] = raw["required"]
+    for list_k in (
+        "blocked_local_commands",
+        "blocked_local_patterns",
+        "allowed_local_commands",
+        "allowed_local_patterns",
+        "required_commands",
+        "mcp_tools",
+    ):
+        if isinstance(raw.get(list_k), list):
+            out[list_k] = [str(x).strip() for x in raw[list_k] if isinstance(x, str) and x.strip()]
+    if isinstance(raw.get("instructions"), str):
+        out["instructions"] = raw["instructions"].strip()
+    return out
+
+
+def _normalize_build_overrides(raw: Any) -> dict[str, Any]:
+    """Extract only explicitly provided, type-validated keys for a scope's build override."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    if isinstance(raw.get("mode"), str) and raw["mode"].strip().lower() in VALID_LEVELS:
+        out["mode"] = raw["mode"].strip().lower()
+    if isinstance(raw.get("required"), bool):
+        out["required"] = raw["required"]
+    for list_k in (
+        "blocked_local_commands",
+        "blocked_local_patterns",
+        "allowed_local_commands",
+        "allowed_local_patterns",
+        "required_commands",
+        "mcp_tools",
+    ):
+        if isinstance(raw.get(list_k), list):
+            out[list_k] = [str(x).strip() for x in raw[list_k] if isinstance(x, str) and x.strip()]
+    if isinstance(raw.get("instructions"), str):
+        out["instructions"] = raw["instructions"].strip()
+    return out
+
+
+def _normalize_workflow_overrides(raw: Any) -> dict[str, Any]:
+    """Extract only explicitly provided, type-validated workflow keys for a scope."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, default_val in DEFAULT_WORKFLOW_SETTINGS.items():
+        if k not in raw or raw[k] is None:
+            continue
+        val = raw[k]
+        if isinstance(default_val, bool):
+            if isinstance(val, bool):
+                out[k] = val
+        elif isinstance(default_val, int):
+            if isinstance(val, int) and not isinstance(val, bool):
+                out[k] = val
+        elif isinstance(default_val, list):
+            if isinstance(val, list):
+                out[k] = [str(x) for x in val if isinstance(x, str) and x]
+        elif isinstance(default_val, str):
+            if isinstance(val, str) and val.strip():
+                out[k] = val.strip()
+    return out
+
+
+def _normalize_scopes(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        raw_paths = item.get("paths")
+        if not isinstance(raw_paths, list):
+            continue
+        paths = [str(p).strip() for p in raw_paths if isinstance(p, str) and p.strip()]
+        if not paths:
+            continue
+        name = str(item.get("name") or "").strip() or f"scope-{idx + 1}"
+        level = _normalize_level(item.get("level"), "")
+        req_rev = item.get("require_review") if isinstance(item.get("require_review"), bool) else None
+        wf_ov = _normalize_workflow_overrides(item.get("workflow"))
+        build_ov = _normalize_build_overrides(item.get("build"))
+        out.append(
+            {
+                "name": name,
+                "paths": paths,
+                "level": level,
+                "require_review": req_rev,
+                "workflow": wf_ov,
+                "build": build_ov,
+            }
+        )
+    return out
+
+
 def _merge_typed_settings(base: dict[str, Any], raw: Any) -> dict[str, Any]:
     """Deep-merge raw settings dict into a typed schema dict, ignoring null/wrong-typed overrides."""
     merged: dict[str, Any] = {}
     for k, v in base.items():
-        if isinstance(v, dict):
+        if k == "scopes":
+            merged[k] = _normalize_scopes(v)
+        elif k == "build":
+            merged[k] = _normalize_build_policy(v)
+        elif isinstance(v, dict):
             merged[k] = dict(v)
         elif isinstance(v, list):
             merged[k] = list(v)
         else:
             merged[k] = v
+
+    explicit_wf: set[str] = {str(k) for k in (base.get("_explicit_workflow_keys") or []) if isinstance(k, str)}
+    explicit_req_rev = bool(base.get("_explicit_require_review", False))
+
     if not isinstance(raw, dict):
+        merged["_explicit_workflow_keys"] = sorted(explicit_wf)
+        merged["_explicit_require_review"] = explicit_req_rev
         return merged
-    for key, default_val in base.items():
+
+    is_premerged = "_explicit_workflow_keys" in raw
+    if isinstance(raw.get("_explicit_workflow_keys"), list):
+        explicit_wf.update(str(k) for k in raw["_explicit_workflow_keys"] if isinstance(k, str))
+    if raw.get("_explicit_require_review") is True:
+        explicit_req_rev = True
+
+    for key, default_val in DEFAULT_SETTINGS.items():
         if key not in raw or raw[key] is None:
             continue
         val = raw[key]
-        if isinstance(default_val, dict):
+        if key == "level":
+            merged["level"] = _normalize_level(val, merged.get("level", "strict"))
+        elif key == "scopes":
+            if isinstance(val, list):
+                merged["scopes"] = _normalize_scopes(val)
+        elif key == "build":
             if isinstance(val, dict):
-                merged[key] = _merge_typed_settings(default_val, val)
+                merged["build"] = _normalize_build_policy(val, merged.get("build"))
+        elif key == "workflow":
+            if isinstance(val, dict):
+                cur_wf = merged.get("workflow") if isinstance(merged.get("workflow"), dict) else dict(DEFAULT_WORKFLOW_SETTINGS)
+                wf_ov = _normalize_workflow_overrides(val)
+                cur_wf.update(wf_ov)
+                merged["workflow"] = cur_wf
+                if not is_premerged:
+                    explicit_wf.update(wf_ov.keys())
         elif isinstance(default_val, bool):
             if isinstance(val, bool):
                 merged[key] = val
+                if key == "require_review" and not is_premerged:
+                    explicit_req_rev = True
         elif isinstance(default_val, int):
             if isinstance(val, int) and not isinstance(val, bool):
                 merged[key] = val
@@ -180,6 +359,9 @@ def _merge_typed_settings(base: dict[str, Any], raw: Any) -> dict[str, Any]:
         elif isinstance(default_val, str):
             if isinstance(val, str) and val.strip():
                 merged[key] = val.strip()
+
+    merged["_explicit_workflow_keys"] = sorted(explicit_wf)
+    merged["_explicit_require_review"] = explicit_req_rev
     return merged
 
 
@@ -366,6 +548,783 @@ def _has_gh_skip_token(text: str) -> bool:
         return False
     low = text.lower()
     return "#nogh" in low or "[skip-gh]" in low
+
+
+def _has_build_skip_token(text: str) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    return "#nobuild" in low or "[skip-build]" in low
+
+
+def _user_mandated_local_build(last_user_input: str, latest_user_text: str) -> bool:
+    combined = f"{last_user_input or ''} {latest_user_text or ''}".lower()
+    if any(
+        tok in combined
+        for tok in (
+            "#localbuild",
+            "[allow-local-build]",
+            "build locally",
+            "compile locally",
+            "local build",
+            "manual build",
+            "manually build",
+            "build manually",
+            "compile manually",
+            "run dotnet build",
+            "run dotnet test",
+            "run msbuild",
+            "run cmake",
+        )
+    ):
+        return True
+    return False
+
+
+def _user_mandated_review(user_text: str) -> bool:
+    low = (user_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "#review",
+            "[require-review]",
+            "adversarial review",
+            "run review",
+            "full review",
+        )
+    )
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    pat = _norm_posix(pattern).lstrip("/")
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+            continue
+        if pat[i : i + 3] == "/**" and i + 3 == n:
+            out.append("(?:/.*)?")
+            i += 3
+            continue
+        if pat.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        ch = pat[i]
+        if ch == "*":
+            out.append("[^/]*")
+        elif ch == "?":
+            out.append("[^/]")
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    out.append("$")
+    return re.compile("".join(out), re.IGNORECASE)
+
+
+def _path_matches_glob(rel_posix: str, pattern: str) -> bool:
+    """Match a repo-relative POSIX path against a glob pattern (`**/`, `/**`, `*`, `?`, or basename)."""
+    if not rel_posix or not pattern:
+        return False
+    norm_path = _norm_posix(rel_posix).lstrip("/")
+    norm_pat = _norm_posix(pattern).lstrip("/")
+    if not norm_path or not norm_pat:
+        return False
+    target = os.path.basename(norm_path) if "/" not in norm_pat else norm_path
+    try:
+        return bool(_glob_to_regex(norm_pat).match(target))
+    except re.error:
+        return False
+
+
+def _is_synthetic_marker_key(file_key: str) -> bool:
+    return (
+        file_key == "__git_verification_failed__"
+        or file_key.endswith("/__git_verification_failed__")
+        or file_key.endswith("/__worktree_removed_before_pass__")
+    )
+
+
+def _collect_known_worktree_roots(state: dict[str, Any], repo_root: str = "") -> list[str]:
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        if not p:
+            return
+        abs_p = _resolve_abs(p)
+        cmp_p = _norm_compare(abs_p)
+        if cmp_p and cmp_p not in seen:
+            seen.add(cmp_p)
+            roots.append(abs_p)
+
+    for wt_k, wt_v in (state.get("tracked_worktrees") or {}).items():
+        _add(str((wt_v or {}).get("repo_root") or wt_k))
+    seal = state.get("pass_seal") if isinstance(state.get("pass_seal"), dict) else None
+    if seal:
+        for wt_k, wt_v in (seal.get("worktree_seals") or {}).items():
+            _add(str((wt_v or {}).get("repo_root") or wt_k))
+        _add(str((seal.get("main_repo") or {}).get("repo_root") or ""))
+    _add(str((state.get("baseline") or {}).get("repo_root") or ""))
+    _add(repo_root)
+    roots.sort(key=len, reverse=True)
+    return roots
+
+
+def _repo_rel_for_scope(
+    file_key: str,
+    repo_root: str = "",
+    worktree_roots: list[str] | None = None,
+    repo_cache: dict[str, str] | None = None,
+) -> str:
+    """Normalize a code_files entry (relative or worktree-prefixed absolute) to its repo-relative POSIX path."""
+    if not file_key:
+        return ""
+    norm = _norm_posix(file_key)
+    is_abs = os.path.isabs(file_key) or bool(re.match(r"^[A-Za-z]:/", norm))
+    if not is_abs:
+        return norm.lstrip("/")
+    abs_k = _resolve_abs(file_key)
+    candidates: list[str] = []
+    if worktree_roots:
+        candidates.extend(worktree_roots)
+    if repo_root:
+        candidates.append(_resolve_abs(repo_root))
+    candidates.sort(key=len, reverse=True)
+    for root in candidates:
+        if root and _path_is_inside_dir(abs_k, root):
+            try:
+                rel = _norm_posix(os.path.relpath(abs_k, root))
+                if not rel.startswith("../") and rel != "..":
+                    return rel.lstrip("/")
+            except ValueError:
+                pass
+    cache = repo_cache if repo_cache is not None else {}
+    f_repo = _git_root_for_file(abs_k, cache, timeout=2.0)
+    if f_repo and _path_is_inside_dir(abs_k, f_repo):
+        try:
+            rel = _norm_posix(os.path.relpath(abs_k, f_repo))
+            if not rel.startswith("../") and rel != "..":
+                return rel.lstrip("/")
+        except ValueError:
+            pass
+    return norm.lstrip("/")
+
+
+def _match_scopes_for_files(
+    files: list[str],
+    settings: dict[str, Any],
+    repo_root: str = "",
+    worktree_roots: list[str] | None = None,
+) -> tuple[list[tuple[dict[str, Any], list[str]]], list[str]]:
+    """Return ([(scope_dict, matched_files)], unmatched_files) preserving scope order."""
+    scopes: list[dict[str, Any]] = [s for s in (settings.get("scopes") or []) if isinstance(s, dict)]
+    if not scopes or not files:
+        return [], list(files)
+    matched_by_idx: dict[int, list[str]] = {}
+    unmatched: list[str] = []
+    repo_cache: dict[str, str] = {}
+    for fk in files:
+        if _is_synthetic_marker_key(fk):
+            unmatched.append(fk)
+            continue
+        rel = _repo_rel_for_scope(fk, repo_root=repo_root, worktree_roots=worktree_roots, repo_cache=repo_cache)
+        hit_any = False
+        for idx, sc in enumerate(scopes):
+            if any(_path_matches_glob(rel, pat) for pat in (sc.get("paths") or [])):
+                matched_by_idx.setdefault(idx, []).append(fk)
+                hit_any = True
+        if not hit_any:
+            unmatched.append(fk)
+    matched_list = [(scopes[idx], matched_by_idx[idx]) for idx in sorted(matched_by_idx.keys())]
+    return matched_list, unmatched
+
+
+def _resolve_single_source_policy(
+    level: str,
+    base_wf: dict[str, Any],
+    explicit_wf_keys: set[str],
+    req_rev_val: bool,
+    explicit_req_rev: bool,
+    user_text: str,
+    force_strict: bool,
+    force_review: bool,
+) -> tuple[str, bool, dict[str, Any]]:
+    eff_level = "strict" if force_strict else _normalize_level(level, "strict")
+    low = (user_text or "").lower()
+    mandated_rev = force_review or _user_mandated_review(user_text)
+    mandated_wt = "#worktree" in low or "[require-worktree]" in low
+    mandated_gh = "#gh" in low or "[require-gh]" in low
+
+    wf = dict(base_wf)
+    if eff_level == "strict":
+        eff_req_rev = True if force_review else bool(req_rev_val)
+        return eff_level, eff_req_rev, wf
+
+    if eff_level == "user_mandated":
+        if explicit_req_rev:
+            eff_req_rev = bool(req_rev_val) or mandated_rev
+        else:
+            eff_req_rev = mandated_rev
+        for k in GATED_WORKFLOW_KEYS:
+            if k in explicit_wf_keys:
+                wf[k] = bool(wf.get(k, False))
+            elif k == "require_worktree":
+                wf[k] = mandated_wt
+            else:
+                wf[k] = mandated_gh
+        return eff_level, eff_req_rev, wf
+
+    # eff_level == "free"
+    eff_req_rev = True if force_review else (bool(req_rev_val) if explicit_req_rev else False)
+    for k in GATED_WORKFLOW_KEYS:
+        if k in explicit_wf_keys:
+            wf[k] = bool(wf.get(k, False))
+        else:
+            wf[k] = False
+    return eff_level, eff_req_rev, wf
+
+
+def _resolve_effective_policy_for_files(
+    settings: dict[str, Any],
+    files: list[str],
+    repo_root: str = "",
+    user_text: str = "",
+    worktree_roots: list[str] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective allowance level, require_review, workflow, and matched scopes for `files`.
+
+    When files span multiple scopes, the MOST RESTRICTIVE policy wins (`strict > user_mandated > free`).
+    """
+    low = (user_text or "").lower()
+    force_strict = "#strict" in low or "[strict]" in low
+    force_review = "#review" in low or "[require-review]" in low
+
+    base_level = _normalize_level(settings.get("level"), "strict")
+    base_wf = dict(DEFAULT_WORKFLOW_SETTINGS)
+    if isinstance(settings.get("workflow"), dict):
+        base_wf.update(settings["workflow"])
+    base_explicit_wf = {str(k) for k in (settings.get("_explicit_workflow_keys") or []) if isinstance(k, str)}
+    base_req_rev = bool(settings.get("require_review", True))
+    base_explicit_req_rev = bool(settings.get("_explicit_require_review", False))
+
+    matched_scopes, unmatched_files = _match_scopes_for_files(
+        files, settings, repo_root=repo_root, worktree_roots=worktree_roots
+    )
+
+    sources: list[tuple[str, bool, dict[str, Any]]] = []
+    merged_non_gated_wf = dict(base_wf)
+
+    for sc, _sc_files in matched_scopes:
+        sc_level = sc.get("level") or base_level
+        sc_wf_ov = sc.get("workflow") if isinstance(sc.get("workflow"), dict) else {}
+        sc_wf = dict(base_wf)
+        sc_wf.update(sc_wf_ov)
+        merged_non_gated_wf.update(sc_wf_ov)
+        sc_explicit_wf = set(sc_wf_ov.keys())
+        if not sc.get("level"):
+            sc_explicit_wf |= base_explicit_wf
+        if sc.get("require_review") is not None:
+            sc_req_rev = bool(sc["require_review"])
+            sc_explicit_req = True
+        else:
+            sc_req_rev = base_req_rev
+            sc_explicit_req = base_explicit_req_rev if not sc.get("level") else False
+        sources.append(
+            _resolve_single_source_policy(
+                sc_level,
+                sc_wf,
+                sc_explicit_wf,
+                sc_req_rev,
+                sc_explicit_req,
+                user_text,
+                force_strict,
+                force_review,
+            )
+        )
+
+    if unmatched_files or not matched_scopes:
+        sources.append(
+            _resolve_single_source_policy(
+                base_level,
+                base_wf,
+                base_explicit_wf,
+                base_req_rev,
+                base_explicit_req_rev,
+                user_text,
+                force_strict,
+                force_review,
+            )
+        )
+
+    eff_level = max((s[0] for s in sources), key=lambda lv: LEVEL_RANK.get(lv, 2))
+    eff_req_rev = any(s[1] for s in sources)
+    eff_wf = dict(merged_non_gated_wf)
+    for k in GATED_WORKFLOW_KEYS:
+        eff_wf[k] = any(bool(s[2].get(k, False)) for s in sources)
+
+    eff_settings = dict(settings)
+    eff_settings["level"] = eff_level
+    eff_settings["require_review"] = eff_req_rev
+    eff_settings["workflow"] = eff_wf
+
+    return {
+        "level": eff_level,
+        "require_review": eff_req_rev,
+        "workflow": eff_wf,
+        "settings": eff_settings,
+        "matched_scopes": matched_scopes,
+        "unmatched_files": unmatched_files,
+    }
+
+
+def _sealed_reviewed_files(seal: dict[str, Any] | None) -> list[str]:
+    if not isinstance(seal, dict):
+        return []
+    out: list[str] = []
+    for rel_map in (seal.get("reviewed_rel_hashes_by_repo") or {}).values():
+        if isinstance(rel_map, dict):
+            out.extend(str(k) for k in rel_map.keys())
+    for abs_p in (seal.get("non_git_hashes") or {}).keys():
+        out.append(str(abs_p))
+    return sorted(set(out))
+
+
+def _norm_cmd_head(tok: str) -> str:
+    h = os.path.basename(tok).lower()
+    for ext in (".exe", ".cmd", ".bat", ".ps1"):
+        if h.endswith(ext):
+            h = h[: -len(ext)]
+            break
+    return h
+
+
+def _extract_executable_segments(cmd_line: str, _depth: int = 0) -> list[tuple[str, list[str]]]:
+    """Extract normalized executable command segments `(seg_text, tokens)` from shell commands."""
+    if not cmd_line or _depth > 3:
+        return []
+    out: list[tuple[str, list[str]]] = []
+    for seg in _split_shell_segments_with_groups(cmd_line):
+        if seg in ("(", ")", "$(", "`(", "`)"):
+            continue
+        try:
+            tokens = _split_shell_tokens(seg)
+        except ValueError:
+            tokens = seg.split()
+        if not tokens:
+            continue
+        while tokens:
+            if len(tokens) >= 3 and tokens[0].startswith("$") and tokens[1] == "=":
+                tokens = tokens[2:]
+                continue
+            if len(tokens) >= 2 and _PS_VAR_ASSIGN_RE.match(tokens[0]):
+                tokens = tokens[1:]
+                continue
+            break
+        tokens, _ = _strip_command_prefixes(tokens, "")
+        if not tokens:
+            continue
+        head_noext = _norm_cmd_head(tokens[0])
+        inner = _unwrap_shell_wrapper_script(head_noext, tokens)
+        if inner:
+            out.extend(_extract_executable_segments(inner, _depth=_depth + 1))
+            continue
+        out.append((" ".join(tokens), tokens))
+    return out
+
+
+def _segment_matches_command_rule(tokens: list[str], rule: str) -> bool:
+    """Match an executable command token list against a rule like `msbuild`, `dotnet build`, or `cmake --build`."""
+    if not tokens or not rule or not rule.strip():
+        return False
+    r_toks = rule.strip().lower().split()
+    if not r_toks:
+        return False
+    head_norm = _norm_cmd_head(tokens[0])
+    r0 = _norm_cmd_head(r_toks[0])
+    if head_norm != r0 and tokens[0].lower() != r_toks[0]:
+        return False
+    if len(r_toks) == 1:
+        return True
+    rest_low = [t.lower() for t in tokens[1:]]
+    if not rest_low:
+        return False
+    # Flag-based subcommand rule (e.g. `cmake --build`, `devenv /build`): match flags in order anywhere in args.
+    if r_toks[1].startswith(("-", "/")):
+        pos = 0
+        for rt in r_toks[1:]:
+            found = False
+            while pos < len(rest_low):
+                cur = rest_low[pos]
+                pos += 1
+                if cur == rt or (rt.startswith("--") and cur.startswith(rt + "=")):
+                    found = True
+                    break
+            if not found:
+                return False
+        return True
+    # Subcommand rule (e.g. `dotnet build`, `npm run build`): skip leading global flags before first subcommand.
+    idx = 0
+    while idx < len(rest_low) and rest_low[idx].startswith("-"):
+        idx += 1
+    need = r_toks[1:]
+    return rest_low[idx : idx + len(need)] == need
+
+
+def _segment_matches_pattern_rule(seg_text: str, pattern: str) -> bool:
+    if not seg_text or not pattern:
+        return False
+    try:
+        return bool(re.search(pattern, seg_text, re.IGNORECASE))
+    except re.error:
+        return False
+
+
+def _infer_repo_from_command(cmd_line: str, cwd: str, timeout: float = 2.0) -> str:
+    """Best-effort repo root inference from directory/file arguments inside a shell command."""
+    repo_cache: dict[str, str] = {}
+    for _seg_text, tokens in _extract_executable_segments(cmd_line):
+        for tok in tokens:
+            if not tok or tok.startswith("-"):
+                continue
+            cand = tok.split("=", 1)[1] if ("=" in tok and (":" in tok or "/" in tok or "\\" in tok)) else tok
+            if not any(ch in cand for ch in ("/", "\\", ":")):
+                continue
+            abs_p = _resolve_abs(cand, cwd)
+            if not abs_p:
+                continue
+            if os.path.isdir(abs_p):
+                res = _resolve_main_repo_root(abs_p, timeout=timeout)
+                if res:
+                    return res
+            elif os.path.exists(os.path.dirname(abs_p)):
+                f_repo = _git_root_for_file(abs_p, repo_cache, timeout=timeout)
+                if f_repo:
+                    res = _resolve_main_repo_root(f_repo, timeout=timeout)
+                    if res:
+                        return res
+    return ""
+
+
+def _collect_all_build_policies(settings: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    top_build = _normalize_build_policy(settings.get("build"))
+    policies: list[tuple[str, dict[str, Any]]] = [("default", top_build)]
+    for sc in settings.get("scopes") or []:
+        if not isinstance(sc, dict):
+            continue
+        sc_build_ov = sc.get("build") if isinstance(sc.get("build"), dict) else {}
+        if sc_build_ov:
+            policies.append((str(sc.get("name") or "scope"), _normalize_build_policy(sc_build_ov, top_build)))
+    return policies
+
+
+def _evaluate_pretool_run_command(
+    cmd_line: str,
+    eff_settings: dict[str, Any],
+    last_user_input: str,
+    latest_user_text: str,
+) -> dict[str, Any]:
+    """Enforce per-scope `build.mode` (`strict` / `user_mandated` / `free`) on `run_command`."""
+    if not cmd_line or not cmd_line.strip():
+        return {"decision": "allow"}
+    policies = _collect_all_build_policies(eff_settings)
+    blocking_policies = [
+        (name, pol)
+        for name, pol in policies
+        if pol["mode"] in ("strict", "user_mandated")
+        and (pol["blocked_local_commands"] or pol["blocked_local_patterns"])
+    ]
+    if not blocking_policies:
+        return {"decision": "allow"}
+
+    if (
+        _has_skip_token(last_user_input, eff_settings)
+        or _has_skip_token(latest_user_text, eff_settings)
+        or _has_build_skip_token(last_user_input)
+        or _has_build_skip_token(latest_user_text)
+    ):
+        return {"decision": "allow"}
+
+    user_mandated_local = _user_mandated_local_build(last_user_input, latest_user_text)
+    explicitly_blocked_heads: set[str] = set()
+    for _name, pol in blocking_policies:
+        for rule in pol["blocked_local_commands"]:
+            r0 = rule.strip().split()[0] if rule.strip() else ""
+            if r0:
+                explicitly_blocked_heads.add(_norm_cmd_head(r0))
+
+    permitting_policies = [
+        (name, pol)
+        for name, pol in policies
+        if (pol["mode"] == "free" or (pol["mode"] == "user_mandated" and user_mandated_local))
+        and (pol["allowed_local_commands"] or pol["allowed_local_patterns"])
+    ]
+
+    skip_heads = _READONLY_CMDS | {"git", "gh"}
+    for seg_text, tokens in _extract_executable_segments(cmd_line):
+        if not tokens:
+            continue
+        head_norm = _norm_cmd_head(tokens[0])
+        if head_norm in skip_heads and head_norm not in explicitly_blocked_heads:
+            continue
+
+        # Explicit allow rules from any permitted scope carve out from broad blocks (e.g. `msbuild.*\.csproj`).
+        explicitly_allowed = False
+        for _a_name, a_pol in permitting_policies:
+            if any(_segment_matches_command_rule(tokens, r) for r in a_pol["allowed_local_commands"]):
+                explicitly_allowed = True
+                break
+            if any(_segment_matches_pattern_rule(seg_text, p) for p in a_pol["allowed_local_patterns"]):
+                explicitly_allowed = True
+                break
+        if explicitly_allowed:
+            continue
+
+        for b_name, b_pol in blocking_policies:
+            if b_pol["mode"] == "user_mandated" and user_mandated_local:
+                continue
+            matched_rule = ""
+            for r in b_pol["blocked_local_commands"]:
+                if _segment_matches_command_rule(tokens, r):
+                    matched_rule = r
+                    break
+            if not matched_rule:
+                for p in b_pol["blocked_local_patterns"]:
+                    if _segment_matches_pattern_rule(seg_text, p):
+                        matched_rule = f"/{p}/"
+                        break
+            if matched_rule:
+                parts = [
+                    f"[AGY-FORGE BUILD GUARD] Local build command `{seg_text[:120]}` is blocked by scope `{b_name}` "
+                    f"(`build.mode: \"{b_pol['mode']}\"`, matched `{matched_rule}`)."
+                ]
+                if b_pol["mcp_tools"]:
+                    parts.append("Required build MCP tool(s): " + ", ".join(f"`{t}`" for t in b_pol["mcp_tools"]) + ".")
+                if b_pol["instructions"]:
+                    parts.append(f"Build instructions: {b_pol['instructions']}")
+                if b_pol["mode"] == "user_mandated":
+                    parts.append("To run this build locally, the user must explicitly authorize it (e.g. `#localbuild` or `build locally`).")
+                parts.append("(Or opt out of build checks with `#nobuild`.)")
+                return {"decision": "deny", "reason": "\n".join(parts)}
+
+    return {"decision": "allow"}
+
+
+_BUILTIN_NON_MCP_TOOLS = {
+    "read_file",
+    "write_file",
+    "edit_file",
+    "run_command",
+    "invoke_subagent",
+    "define_subagent",
+    "manage_subagents",
+    "send_message",
+    "manage_task",
+    "schedule",
+    "update_steps",
+    "ask_question",
+    "search_web",
+    "run_workflow",
+    "swarm",
+    "list_resources",
+    "read_resource",
+}
+
+_MCP_FAILED_STATUSES = {
+    "failed",
+    "error",
+    "compile_error",
+    "build_failed",
+    "timed_out",
+    "timeout",
+    "cancelled",
+    "canceled",
+    "rejected",
+}
+
+
+def _mcp_tool_failed(content: str) -> bool:
+    """Return True if an MCP tool GENERIC result indicates an error or failed build/compile."""
+    if not content:
+        return False
+    low = content.lower()
+    head = low[:300]
+    if any(
+        err in head
+        for err in ("tool execution failed", "error calling mcp tool", "mcp error", "exception:")
+    ):
+        return True
+    stripped = content.strip()
+    candidates: list[str] = []
+    if stripped.startswith("{") and stripped.endswith("}"):
+        candidates.append(stripped)
+    else:
+        brace_s = stripped.find("{")
+        brace_e = stripped.rfind("}")
+        if brace_s >= 0 and brace_e > brace_s:
+            candidates.append(stripped[brace_s : brace_e + 1])
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            if obj.get("ok") is False or obj.get("success") is False or obj.get("passed") is False or obj.get("isError") is True:
+                return True
+            st = str(obj.get("status") or "").strip().lower()
+            if st in _MCP_FAILED_STATUSES:
+                return True
+            for ek in ("exitCode", "exit_code", "returnCode", "return_code"):
+                ev = obj.get(ek)
+                if isinstance(ev, int) and not isinstance(ev, bool) and ev != 0:
+                    return True
+            err_v = obj.get("error")
+            if isinstance(err_v, str) and err_v.strip():
+                return True
+            return False
+    if re.search(r'"(?:ok|success|passed)"\s*:\s*false\b', content, re.IGNORECASE):
+        return True
+    if re.search(r'"isError"\s*:\s*true\b', content, re.IGNORECASE):
+        return True
+    if re.search(
+        r'"status"\s*:\s*"(?:failed|error|compile_error|build_failed|timed_out|timeout|cancelled|canceled|rejected)"',
+        content,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.search(r'"exit_?[cC]ode"\s*:\s*(?!0\b)-?\d+', content):
+        return True
+    return False
+
+
+def _mcp_call_matches_rule(call: dict[str, Any], rule: str) -> bool:
+    r = (rule or "").strip().lower()
+    if not r:
+        return False
+    server = str(call.get("server") or "").strip().lower()
+    tool = str(call.get("tool") or "").strip().lower()
+    if not tool:
+        return False
+    if ":" in r:
+        r_srv, r_tool = r.split(":", 1)
+        return server == r_srv.strip() and tool == r_tool.strip()
+    if "/" in r:
+        r_srv, r_tool = r.split("/", 1)
+        return server == r_srv.strip() and tool == r_tool.strip()
+    return tool == r or (server and f"mcp__{server}__{tool}" == r)
+
+
+def _evaluate_build_check_gate(
+    state: dict[str, Any],
+    scan: dict[str, Any],
+    policy: dict[str, Any],
+    settings: dict[str, Any],
+    last_edit_step: int,
+    last_user_input: str,
+    latest_user_text: str,
+) -> str | None:
+    """Verify a passing compile/build ran after the latest code edit for every scope with `build.required: true`."""
+    if _has_build_skip_token(last_user_input) or _has_build_skip_token(latest_user_text):
+        return None
+
+    top_build = _normalize_build_policy(settings.get("build"))
+    required_checks: list[tuple[str, dict[str, Any], list[str]]] = []
+
+    for sc, sc_files in policy.get("matched_scopes") or []:
+        eff_b = _normalize_build_policy(sc.get("build"), top_build)
+        if eff_b["required"]:
+            required_checks.append((str(sc.get("name") or "scope"), eff_b, list(sc_files)))
+
+    unmatched = policy.get("unmatched_files") or []
+    if (unmatched or not (policy.get("matched_scopes") or [])) and top_build["required"]:
+        required_checks.append(("default", top_build, list(unmatched)))
+
+    if not required_checks:
+        return None
+
+    turn_start = int(state.get("turn_start_step", 0))
+    seal = _get_valid_pass_seal(state, scan)
+    seal_reply = int(seal["reply_step"]) if seal else -1
+    strict_after = max(last_edit_step, seal_reply)
+
+    def _is_after_edit(step_num: int) -> bool:
+        if strict_after >= 0:
+            return step_num > strict_after
+        return step_num >= turn_start
+
+    user_mandated_local = _user_mandated_local_build(last_user_input, latest_user_text)
+    verified_mcp = [
+        c for c in (scan.get("verified_mcp_calls") or []) if _is_after_edit(int(c.get("planner_step", -1)))
+    ]
+    verified_cmds = [
+        c for c in (scan.get("verified_commands") or []) if _is_after_edit(int(c.get("planner_step", -1)))
+    ]
+
+    missing_blocks: list[str] = []
+    for scope_name, b_pol, sc_files in required_checks:
+        mode = b_pol["mode"]
+        mcp_rules = b_pol["mcp_tools"]
+        req_cmds = b_pol["required_commands"]
+        allow_cmds = b_pol["allowed_local_commands"]
+        allow_pats = b_pol["allowed_local_patterns"]
+        can_use_local = (mode == "free") or (mode == "user_mandated" and user_mandated_local)
+
+        satisfied = False
+        if mcp_rules and any(
+            _mcp_call_matches_rule(call, rule) for call in verified_mcp for rule in mcp_rules
+        ):
+            satisfied = True
+
+        if not satisfied and (req_cmds or (can_use_local and (allow_cmds or allow_pats))):
+            for vc in verified_cmds:
+                for seg_text, tokens in _extract_executable_segments(str(vc.get("cmd") or "")):
+                    if req_cmds and any(_segment_matches_command_rule(tokens, r) for r in req_cmds):
+                        satisfied = True
+                        break
+                    if can_use_local:
+                        if any(_segment_matches_command_rule(tokens, r) for r in allow_cmds):
+                            satisfied = True
+                            break
+                        if any(_segment_matches_pattern_rule(seg_text, p) for p in allow_pats):
+                            satisfied = True
+                            break
+                if satisfied:
+                    break
+
+        if not satisfied:
+            shown = ", ".join(sc_files[:8])
+            if len(sc_files) > 8:
+                shown += f", ... (+{len(sc_files) - 8} more)"
+            accepted: list[str] = []
+            if mcp_rules:
+                accepted.append("MCP tool(s): " + ", ".join(f"`{t}`" for t in mcp_rules))
+            if req_cmds:
+                accepted.append("command(s): " + ", ".join(f"`{c}`" for c in req_cmds))
+            if can_use_local and (allow_cmds or allow_pats):
+                local_list = [f"`{c}`" for c in allow_cmds] + [f"`/{p}/`" for p in allow_pats]
+                accepted.append("local build command(s): " + ", ".join(local_list))
+            block_lines = [
+                f"- Scope `{scope_name}` (`build.mode: \"{mode}\"`, `build.required: true`)",
+                f"  Modified files ({len(sc_files)}): {shown or '(changed files)'}",
+            ]
+            if accepted:
+                block_lines.append("  Accepted verification: " + " OR ".join(accepted))
+            if b_pol["instructions"]:
+                block_lines.append(f"  Instructions: {b_pol['instructions']}")
+            missing_blocks.append("\n".join(block_lines))
+
+    if not missing_blocks:
+        return None
+
+    return (
+        "[AGY-FORGE BUILD CHECK GATE — STOP BLOCKED]\n"
+        "Modified code files require a passing build/compile verification AFTER your latest code edit before stopping:\n"
+        + "\n".join(missing_blocks)
+        + "\n\nRun the required build/compile verification above, fix any compilation errors, and try again (or opt out with `#nobuild`)."
+    )
 
 
 def _parse_github_slug_from_url(url: str) -> str:
@@ -4485,6 +5444,8 @@ def scan_transcript_reviews(
         "edit_events": [],  # list of (planner_step, abs_path)
         "worktree_add_events": [],  # list of (planner_step, result_step, resolved_wt_path, branch_hint, has_trailing_cmd, is_dynamic)
         "gh_events": [],  # list of verified DONE `gh` CLI invocations & extracted GitHub URLs
+        "verified_commands": [],  # list of succeeding DONE `run_command` invocations
+        "verified_mcp_calls": [],  # list of succeeding DONE MCP tool invocations
         "planner_responses": 0,
         "has_code_edit_tool": False,
         "has_non_readonly_command": False,
@@ -4505,6 +5466,8 @@ def scan_transcript_reviews(
     edit_events: list[tuple[int, str]] = []
     worktree_add_events: list[tuple[int, int, str, str, bool, bool]] = []
     gh_events: list[dict[str, Any]] = []
+    verified_commands: list[dict[str, Any]] = []
+    verified_mcp_calls: list[dict[str, Any]] = []
 
     try:
         with open(read_path, "r", encoding="utf-8", errors="replace") as f:
@@ -4545,14 +5508,26 @@ def scan_transcript_reviews(
                             wt_specs = _parse_worktree_add_specs(cmd_line, cwd)
                             gh_info = _extract_gh_command_info(cmd_line)
                             payload_rc = (
-                                {"wt_specs": wt_specs, "gh_info": gh_info}
-                                if (wt_specs or gh_info)
+                                {"cmd": cmd_line, "wt_specs": wt_specs, "gh_info": gh_info}
+                                if (cmd_line or wt_specs or gh_info)
                                 else None
                             )
                             pending_tools.append((step_idx, name, payload_rc))
                         elif name == "invoke_subagent":
                             is_rev = _is_reviewer_invocation(args, settings)
                             pending_tools.append((step_idx, name, is_rev))
+                        elif step_idx >= turn_start_step and (
+                            name == "call_mcp_tool" or (name and name not in _BUILTIN_NON_MCP_TOOLS)
+                        ):
+                            if name == "call_mcp_tool":
+                                srv = _unquote_arg(args.get("ServerName") or args.get("serverName") or "")
+                                t_nm = _unquote_arg(args.get("ToolName") or args.get("toolName") or "")
+                            else:
+                                srv = ""
+                                t_nm = name
+                            pending_tools.append(
+                                (step_idx, "__mcp__", {"server": srv, "tool": t_nm} if t_nm else None)
+                            )
                         else:
                             pending_tools.append((step_idx, name, None))
 
@@ -4586,36 +5561,61 @@ def scan_transcript_reviews(
                                     )
                                 )
                             gh_info = t_payload.get("gh_info")
-                            if gh_info and status == "DONE":
-                                gh_text = content
-                                if "content" in (step.get("truncated_fields") or []):
+                            cmd_str = str(t_payload.get("cmd") or "")
+                            if status == "DONE":
+                                out_text = content
+                                if gh_info and "content" in (step.get("truncated_fields") or []):
                                     full_gh = _load_full_step_content(transcript_path, step_idx)
                                     if full_gh:
-                                        gh_text = full_gh
-                                if not _gh_command_failed(gh_text):
-                                    gh_events.append(
-                                        {
-                                            "planner_step": t_planner_step,
-                                            "result_step": step_idx,
-                                            "actions": list(gh_info.get("actions") or []),
-                                            "pr_draft": bool(gh_info.get("pr_draft")),
-                                            "issue_labels": list(gh_info.get("issue_labels") or []),
-                                            "issue_create_calls": [
-                                                list(c) for c in (gh_info.get("issue_create_calls") or [])
-                                            ],
-                                            "issue_list_calls": [
-                                                list(c) for c in (gh_info.get("issue_list_calls") or [])
-                                            ],
-                                            "issue_urls": [
-                                                (slug.lower(), int(num))
-                                                for slug, num in GH_ISSUE_URL_RE.findall(gh_text)
-                                            ],
-                                            "pr_urls": [
-                                                (slug.lower(), int(num))
-                                                for slug, num in GH_PR_URL_RE.findall(gh_text)
-                                            ],
-                                        }
-                                    )
+                                        out_text = full_gh
+                                if not _gh_command_failed(out_text):
+                                    if cmd_str:
+                                        verified_commands.append(
+                                            {
+                                                "planner_step": t_planner_step,
+                                                "result_step": step_idx,
+                                                "cmd": cmd_str,
+                                            }
+                                        )
+                                    if gh_info:
+                                        gh_events.append(
+                                            {
+                                                "planner_step": t_planner_step,
+                                                "result_step": step_idx,
+                                                "actions": list(gh_info.get("actions") or []),
+                                                "pr_draft": bool(gh_info.get("pr_draft")),
+                                                "issue_labels": list(gh_info.get("issue_labels") or []),
+                                                "issue_create_calls": [
+                                                    list(c) for c in (gh_info.get("issue_create_calls") or [])
+                                                ],
+                                                "issue_list_calls": [
+                                                    list(c) for c in (gh_info.get("issue_list_calls") or [])
+                                                ],
+                                                "issue_urls": [
+                                                    (slug.lower(), int(num))
+                                                    for slug, num in GH_ISSUE_URL_RE.findall(out_text)
+                                                ],
+                                                "pr_urls": [
+                                                    (slug.lower(), int(num))
+                                                    for slug, num in GH_PR_URL_RE.findall(out_text)
+                                                ],
+                                            }
+                                        )
+                        elif t_name == "__mcp__" and t_payload and status == "DONE":
+                            mcp_text = content
+                            if "content" in (step.get("truncated_fields") or []):
+                                full_mcp = _load_full_step_content(transcript_path, step_idx)
+                                if full_mcp:
+                                    mcp_text = full_mcp
+                            if not _mcp_tool_failed(mcp_text):
+                                verified_mcp_calls.append(
+                                    {
+                                        "planner_step": t_planner_step,
+                                        "result_step": step_idx,
+                                        "server": str(t_payload.get("server") or ""),
+                                        "tool": str(t_payload.get("tool") or ""),
+                                    }
+                                )
                         elif t_name == "invoke_subagent" and t_payload and status == "DONE":
                             m = SUBAGENT_CREATED_RE.search(content)
                             if m:
@@ -4657,6 +5657,8 @@ def scan_transcript_reviews(
     result["edit_events"] = edit_events
     result["worktree_add_events"] = worktree_add_events
     result["gh_events"] = gh_events
+    result["verified_commands"] = verified_commands
+    result["verified_mcp_calls"] = verified_mcp_calls
     result["reviewer_spawns"] = reviewer_spawns
     return result
 
@@ -4925,6 +5927,7 @@ def _try_seal_pass_verdicts(
     state["dynamic_fallback_resolved_steps"] = []
     state["gate_blocks"] = 0
     state["workflow_gate_blocks"] = 0
+    state["build_gate_blocks"] = 0
     return True
 
 
@@ -4963,6 +5966,7 @@ def _init_turn_state(
         "pass_seal": None,
         "gate_blocks": 0,
         "workflow_gate_blocks": 0,
+        "build_gate_blocks": 0,
     }
 
 
@@ -5217,7 +6221,13 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 if not eff_settings.get("enabled", True):
                     return {"decision": "allow"}
                 _, latest_user_text = find_latest_user_turn(transcript_path)
-                wf = eff_settings.get("workflow") if isinstance(eff_settings.get("workflow"), dict) else {}
+                file_policy = _resolve_effective_policy_for_files(
+                    eff_settings,
+                    [abs_p] if abs_p else [],
+                    repo_root=file_repo or cwd,
+                    user_text=f"{last_user_input}\n{latest_user_text}",
+                )
+                wf = file_policy["workflow"]
                 if (
                     bool(wf.get("require_worktree", True))
                     and file_repo
@@ -5254,6 +6264,22 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                                     "(To customize per-repo rules, run `agy-forge-setup` to edit `.agy-forge.json`, or opt out with `#noworktree`.)"
                                 ),
                             }
+        elif tool_name == "run_command":
+            cmd_line = _unquote_arg(args.get("CommandLine") or args.get("commandLine") or "")
+            if cmd_line:
+                pre_repo = _resolve_main_repo_root(cwd, timeout=2.0) if cwd else ""
+                if not pre_repo and cid:
+                    pre_state = load_state(state_file_path(cid))
+                    pre_repo = _infer_active_repo_root(pre_state, None, cwd, timeout=2.0)
+                if not pre_repo:
+                    pre_repo = _infer_repo_from_command(cmd_line, cwd, timeout=2.0)
+                eff_settings = load_effective_settings(base_settings, pre_repo or cwd, timeout=2.0)
+                if not eff_settings.get("enabled", True):
+                    return {"decision": "allow"}
+                _, latest_user_text = find_latest_user_turn(transcript_path)
+                return _evaluate_pretool_run_command(
+                    cmd_line, eff_settings, last_user_input, latest_user_text
+                )
         return {"decision": "allow"}
 
     # Subagents never enter the top-level review gate (prevents recursion).
@@ -5584,12 +6610,23 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
         )
         code_files = changes["code_files"]
         fingerprint = changes["fingerprint"]
+        active_repo_for_scope = inferred_repo or cwd
+        known_wt_roots = _collect_known_worktree_roots(state, active_repo_for_scope)
+        combined_user_text = f"{last_user_input}\n{latest_user_text}"
 
         if not code_files:
             # Pure Q&A, docs-only edits, reverted no-op, or sealed PASS with zero unreviewed post-PASS edits.
-            if _get_valid_pass_seal(state, scan) is not None:
+            seal = _get_valid_pass_seal(state, scan)
+            if seal is not None:
+                seal_policy = _resolve_effective_policy_for_files(
+                    settings,
+                    _sealed_reviewed_files(seal),
+                    repo_root=active_repo_for_scope,
+                    user_text=combined_user_text,
+                    worktree_roots=known_wt_roots,
+                )
                 wf_reason = _evaluate_github_workflow_gate(
-                    state, scan, settings, cwd, latest_user_text, last_user_input
+                    state, scan, seal_policy["settings"], cwd, latest_user_text, last_user_input
                 )
                 if wf_reason:
                     wf_blocks = int(state.get("workflow_gate_blocks", 0))
@@ -5602,9 +6639,44 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
         last_edit_step = max(int(state.get("last_code_edit_step", -1)), scan["last_code_edit_step"])
         state["last_code_edit_step"] = last_edit_step
 
+        policy = _resolve_effective_policy_for_files(
+            settings,
+            code_files,
+            repo_root=active_repo_for_scope,
+            user_text=combined_user_text,
+            worktree_roots=known_wt_roots,
+        )
+        max_rounds = max(1, int(settings.get("max_rounds", 4)))
+
+        # Build-check gate runs BEFORE adversarial review so compile errors are caught immediately.
+        build_reason = _evaluate_build_check_gate(
+            state, scan, policy, settings, last_edit_step, last_user_input, latest_user_text
+        )
+        if build_reason:
+            b_blocks = int(state.get("build_gate_blocks", 0))
+            if b_blocks < max_rounds:
+                state["build_gate_blocks"] = b_blocks + 1
+                save_state(st_path, state)
+                return {"decision": "continue", "reason": build_reason}
+
+        # When effective policy relaxes adversarial review (`free` or unmandated `user_mandated`),
+        # skip the adversarial review gate while still honoring any explicitly mandated GH checks.
+        if not policy["require_review"]:
+            wf_reason = _evaluate_github_workflow_gate(
+                state, scan, policy["settings"], cwd, latest_user_text, last_user_input
+            )
+            if wf_reason:
+                wf_blocks = int(state.get("workflow_gate_blocks", 0))
+                if wf_blocks < 2:
+                    state["workflow_gate_blocks"] = wf_blocks + 1
+                    save_state(st_path, state)
+                    return {"decision": "continue", "reason": wf_reason}
+            save_state(st_path, state)
+            return {}
+
         if _try_seal_pass_verdicts(state, scan, changes, cwd, settings, artifact_dir, git_timeout=8.0):
             wf_reason = _evaluate_github_workflow_gate(
-                state, scan, settings, cwd, latest_user_text, last_user_input
+                state, scan, policy["settings"], cwd, latest_user_text, last_user_input
             )
             if wf_reason:
                 wf_blocks = int(state.get("workflow_gate_blocks", 0))
