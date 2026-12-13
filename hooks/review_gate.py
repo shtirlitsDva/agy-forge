@@ -296,7 +296,12 @@ def _normalize_scopes(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _merge_typed_settings(base: dict[str, Any], raw: Any) -> dict[str, Any]:
+def _merge_typed_settings(
+    base: dict[str, Any],
+    raw: Any,
+    *,
+    track_explicit: bool = True,
+) -> dict[str, Any]:
     """Deep-merge raw settings dict into a typed schema dict, ignoring null/wrong-typed overrides."""
     merged: dict[str, Any] = {}
     for k, v in base.items():
@@ -343,12 +348,12 @@ def _merge_typed_settings(base: dict[str, Any], raw: Any) -> dict[str, Any]:
                 wf_ov = _normalize_workflow_overrides(val)
                 cur_wf.update(wf_ov)
                 merged["workflow"] = cur_wf
-                if not is_premerged:
+                if track_explicit and not is_premerged:
                     explicit_wf.update(wf_ov.keys())
         elif isinstance(default_val, bool):
             if isinstance(val, bool):
                 merged[key] = val
-                if key == "require_review" and not is_premerged:
+                if key == "require_review" and track_explicit and not is_premerged:
                     explicit_req_rev = True
         elif isinstance(default_val, int):
             if isinstance(val, int) and not isinstance(val, bool):
@@ -366,11 +371,11 @@ def _merge_typed_settings(base: dict[str, Any], raw: Any) -> dict[str, Any]:
 
 
 def load_settings(settings_path: Path = SETTINGS_PATH) -> dict[str, Any]:
-    merged = _merge_typed_settings(DEFAULT_SETTINGS, None)
+    merged = _merge_typed_settings(DEFAULT_SETTINGS, None, track_explicit=False)
     try:
         if settings_path.is_file():
             raw = json.loads(settings_path.read_text(encoding="utf-8"))
-            merged = _merge_typed_settings(DEFAULT_SETTINGS, raw)
+            merged = _merge_typed_settings(DEFAULT_SETTINGS, raw, track_explicit=False)
     except Exception:
         pass
     return merged
@@ -461,17 +466,25 @@ def _user_authorized_config_edit(last_user_input: str, latest_user_text: str) ->
 
 _GH_EXIT_CODE_RE = re.compile(r"(?m)^\s*Command exited with code\s+(-?\d+)\b", re.IGNORECASE)
 _PS_VAR_ASSIGN_RE = re.compile(r"^\$[A-Za-z_][A-Za-z0-9_]*=$")
+BG_TASK_ID_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)", re.IGNORECASE)
+BG_TASK_FINISHED_RE = re.compile(r'Task id\s+"([^"]+)"\s+finished with result:(.*)', re.DOTALL | re.IGNORECASE)
+
+
+def _extract_command_exit_code(output_text: str) -> int | None:
+    """Extract numeric exit code from a run_command output header (before `Command output:`), or None."""
+    if not output_text:
+        return None
+    header = output_text.split("Command output:", 1)[0]
+    m = _GH_EXIT_CODE_RE.search(header)
+    if not m:
+        return None
+    return int(m.group(1))
 
 
 def _gh_command_failed(output_text: str) -> bool:
     """Return True if a run_command GENERIC header reported a non-zero exit code (PR2 HIGH-1 / R2 MEDIUM-1)."""
-    if not output_text:
-        return False
-    header = output_text.split("Command output:", 1)[0]
-    m = _GH_EXIT_CODE_RE.search(header)
-    if not m:
-        return False
-    return int(m.group(1)) != 0
+    code = _extract_command_exit_code(output_text)
+    return code is not None and code != 0
 
 
 def _main_repo_from_common_dir(common_dir: str, timeout: float = 2.0) -> str:
@@ -690,7 +703,9 @@ def _repo_rel_for_scope(
     abs_k = _resolve_abs(file_key)
     candidates: list[str] = []
     if worktree_roots:
-        candidates.extend(worktree_roots)
+        for r in worktree_roots:
+            if r:
+                candidates.append(_resolve_abs(r))
     if repo_root:
         candidates.append(_resolve_abs(repo_root))
     candidates.sort(key=len, reverse=True)
@@ -770,12 +785,11 @@ def _resolve_single_source_policy(
         else:
             eff_req_rev = mandated_rev
         for k in GATED_WORKFLOW_KEYS:
+            mandated_k = mandated_wt if k == "require_worktree" else mandated_gh
             if k in explicit_wf_keys:
-                wf[k] = bool(wf.get(k, False))
-            elif k == "require_worktree":
-                wf[k] = mandated_wt
+                wf[k] = bool(wf.get(k, False)) or mandated_k
             else:
-                wf[k] = mandated_gh
+                wf[k] = mandated_k
         return eff_level, eff_req_rev, wf
 
     # eff_level == "free"
@@ -966,11 +980,23 @@ def _segment_matches_command_rule(tokens: list[str], rule: str) -> bool:
             if not found:
                 return False
         return True
-    # Subcommand rule (e.g. `dotnet build`, `npm run build`): skip leading global flags before first subcommand.
+    # Subcommand rule (e.g. `dotnet build`, `npm run build`): skip leading global flags
+    # (including value-taking global flags like `npm --prefix app run build`), while
+    # stopping at the first real subcommand so `dotnet test --filter build` never matches `dotnet build`.
+    need = r_toks[1:]
     idx = 0
     while idx < len(rest_low) and rest_low[idx].startswith("-"):
-        idx += 1
-    need = r_toks[1:]
+        tok = rest_low[idx]
+        if (
+            "=" not in tok
+            and ":" not in tok
+            and idx + 1 < len(rest_low)
+            and not rest_low[idx + 1].startswith("-")
+            and rest_low[idx + 1 : idx + 1 + len(need)] != need
+        ):
+            idx += 2
+        else:
+            idx += 1
     return rest_low[idx : idx + len(need)] == need
 
 
@@ -1146,6 +1172,52 @@ _MCP_FAILED_STATUSES = {
 }
 
 
+def _has_blocking_build_policies(eff_settings: dict[str, Any]) -> bool:
+    for _name, pol in _collect_all_build_policies(eff_settings):
+        if pol["mode"] in ("strict", "user_mandated") and (
+            pol["blocked_local_commands"] or pol["blocked_local_patterns"]
+        ):
+            return True
+    return False
+
+
+def _json_obj_indicates_failure(obj: Any, _depth: int = 0) -> bool:
+    if _depth > 6:
+        return False
+    if isinstance(obj, dict):
+        if (
+            obj.get("ok") is False
+            or obj.get("success") is False
+            or obj.get("passed") is False
+            or obj.get("compiled") is False
+            or obj.get("isError") is True
+        ):
+            return True
+        st = str(obj.get("status") or "").strip().lower()
+        if st in _MCP_FAILED_STATUSES:
+            return True
+        for ek in ("exitCode", "exit_code", "returnCode", "return_code"):
+            ev = obj.get(ek)
+            if isinstance(ev, int) and not isinstance(ev, bool) and ev != 0:
+                return True
+        err_v = obj.get("error")
+        if err_v is True or (isinstance(err_v, str) and err_v.strip()) or (isinstance(err_v, dict) and bool(err_v)):
+            return True
+        errs_v = obj.get("errors")
+        if isinstance(errs_v, list) and len(errs_v) > 0:
+            return True
+        for val in obj.values():
+            if isinstance(val, (dict, list)) and _json_obj_indicates_failure(val, _depth + 1):
+                return True
+        return False
+    if isinstance(obj, list):
+        return any(
+            isinstance(item, (dict, list)) and _json_obj_indicates_failure(item, _depth + 1)
+            for item in obj
+        )
+    return False
+
+
 def _mcp_tool_failed(content: str) -> bool:
     """Return True if an MCP tool GENERIC result indicates an error or failed build/compile."""
     if not content:
@@ -1171,21 +1243,9 @@ def _mcp_tool_failed(content: str) -> bool:
             obj = json.loads(cand)
         except Exception:
             continue
-        if isinstance(obj, dict):
-            if obj.get("ok") is False or obj.get("success") is False or obj.get("passed") is False or obj.get("isError") is True:
-                return True
-            st = str(obj.get("status") or "").strip().lower()
-            if st in _MCP_FAILED_STATUSES:
-                return True
-            for ek in ("exitCode", "exit_code", "returnCode", "return_code"):
-                ev = obj.get(ek)
-                if isinstance(ev, int) and not isinstance(ev, bool) and ev != 0:
-                    return True
-            err_v = obj.get("error")
-            if isinstance(err_v, str) and err_v.strip():
-                return True
-            return False
-    if re.search(r'"(?:ok|success|passed)"\s*:\s*false\b', content, re.IGNORECASE):
+        if isinstance(obj, (dict, list)):
+            return _json_obj_indicates_failure(obj)
+    if re.search(r'"(?:ok|success|passed|compiled)"\s*:\s*false\b', content, re.IGNORECASE):
         return True
     if re.search(r'"isError"\s*:\s*true\b', content, re.IGNORECASE):
         return True
@@ -1214,7 +1274,7 @@ def _mcp_call_matches_rule(call: dict[str, Any], rule: str) -> bool:
     if "/" in r:
         r_srv, r_tool = r.split("/", 1)
         return server == r_srv.strip() and tool == r_tool.strip()
-    return tool == r or (server and f"mcp__{server}__{tool}" == r)
+    return bool(tool == r or (server and f"mcp__{server}__{tool}" == r))
 
 
 def _evaluate_build_check_gate(
@@ -1225,6 +1285,8 @@ def _evaluate_build_check_gate(
     last_edit_step: int,
     last_user_input: str,
     latest_user_text: str,
+    *,
+    sealed_check: bool = False,
 ) -> str | None:
     """Verify a passing compile/build ran after the latest code edit for every scope with `build.required: true`."""
     if _has_build_skip_token(last_user_input) or _has_build_skip_token(latest_user_text):
@@ -1248,7 +1310,10 @@ def _evaluate_build_check_gate(
     turn_start = int(state.get("turn_start_step", 0))
     seal = _get_valid_pass_seal(state, scan)
     seal_reply = int(seal["reply_step"]) if seal else -1
-    strict_after = max(last_edit_step, seal_reply)
+    # When checking already-sealed reviewed files (PR4 HIGH-2), accept builds that ran after
+    # `last_edit_step` (even before the reviewer replied PASS). For unsealed post-PASS changes,
+    # require a fresh build after both `last_edit_step` and the prior `seal_reply`.
+    strict_after = last_edit_step if sealed_check else max(last_edit_step, seal_reply)
 
     def _is_after_edit(step_num: int) -> bool:
         if strict_after >= 0:
@@ -1268,8 +1333,11 @@ def _evaluate_build_check_gate(
         mode = b_pol["mode"]
         mcp_rules = b_pol["mcp_tools"]
         req_cmds = b_pol["required_commands"]
-        allow_cmds = b_pol["allowed_local_commands"]
-        allow_pats = b_pol["allowed_local_patterns"]
+        local_cmds = list(b_pol["allowed_local_commands"])
+        local_pats = list(b_pol["allowed_local_patterns"])
+        if mode == "user_mandated" and user_mandated_local:
+            local_cmds.extend(b_pol["blocked_local_commands"])
+            local_pats.extend(b_pol["blocked_local_patterns"])
         can_use_local = (mode == "free") or (mode == "user_mandated" and user_mandated_local)
 
         satisfied = False
@@ -1278,17 +1346,17 @@ def _evaluate_build_check_gate(
         ):
             satisfied = True
 
-        if not satisfied and (req_cmds or (can_use_local and (allow_cmds or allow_pats))):
+        if not satisfied and (req_cmds or (can_use_local and (local_cmds or local_pats))):
             for vc in verified_cmds:
                 for seg_text, tokens in _extract_executable_segments(str(vc.get("cmd") or "")):
                     if req_cmds and any(_segment_matches_command_rule(tokens, r) for r in req_cmds):
                         satisfied = True
                         break
                     if can_use_local:
-                        if any(_segment_matches_command_rule(tokens, r) for r in allow_cmds):
+                        if any(_segment_matches_command_rule(tokens, r) for r in local_cmds):
                             satisfied = True
                             break
-                        if any(_segment_matches_pattern_rule(seg_text, p) for p in allow_pats):
+                        if any(_segment_matches_pattern_rule(seg_text, p) for p in local_pats):
                             satisfied = True
                             break
                 if satisfied:
@@ -1303,8 +1371,8 @@ def _evaluate_build_check_gate(
                 accepted.append("MCP tool(s): " + ", ".join(f"`{t}`" for t in mcp_rules))
             if req_cmds:
                 accepted.append("command(s): " + ", ".join(f"`{c}`" for c in req_cmds))
-            if can_use_local and (allow_cmds or allow_pats):
-                local_list = [f"`{c}`" for c in allow_cmds] + [f"`/{p}/`" for p in allow_pats]
+            if can_use_local and (local_cmds or local_pats):
+                local_list = [f"`{c}`" for c in local_cmds] + [f"`/{p}/`" for p in local_pats]
                 accepted.append("local build command(s): " + ", ".join(local_list))
             block_lines = [
                 f"- Scope `{scope_name}` (`build.mode: \"{mode}\"`, `build.required: true`)",
@@ -5468,6 +5536,7 @@ def scan_transcript_reviews(
     gh_events: list[dict[str, Any]] = []
     verified_commands: list[dict[str, Any]] = []
     verified_mcp_calls: list[dict[str, Any]] = []
+    pending_bg_commands: dict[str, dict[str, Any]] = {}
 
     try:
         with open(read_path, "r", encoding="utf-8", errors="replace") as f:
@@ -5522,6 +5591,8 @@ def scan_transcript_reviews(
                             if name == "call_mcp_tool":
                                 srv = _unquote_arg(args.get("ServerName") or args.get("serverName") or "")
                                 t_nm = _unquote_arg(args.get("ToolName") or args.get("toolName") or "")
+                            elif name.startswith("mcp__") and "__" in name[5:]:
+                                srv, t_nm = name[5:].split("__", 1)
                             else:
                                 srv = ""
                                 t_nm = name
@@ -5568,7 +5639,15 @@ def scan_transcript_reviews(
                                     full_gh = _load_full_step_content(transcript_path, step_idx)
                                     if full_gh:
                                         out_text = full_gh
-                                if not _gh_command_failed(out_text):
+                                bg_m = BG_TASK_ID_RE.search(out_text)
+                                if bg_m:
+                                    # Backgrounded command has not finished yet; track until SYSTEM_MESSAGE reports exit code 0 (PR4 HIGH-3).
+                                    if cmd_str:
+                                        pending_bg_commands[bg_m.group(1)] = {
+                                            "planner_step": t_planner_step,
+                                            "cmd": cmd_str,
+                                        }
+                                elif not _gh_command_failed(out_text):
                                     if cmd_str:
                                         verified_commands.append(
                                             {
@@ -5636,6 +5715,23 @@ def scan_transcript_reviews(
                     if not hm:
                         continue
                     sender = hm.group(1)
+                    if sender in pending_bg_commands:
+                        if "content" in (step.get("truncated_fields") or []):
+                            full_bg = _load_full_step_content(transcript_path, step_idx)
+                            if full_bg:
+                                content = full_bg
+                        bg_info = pending_bg_commands[sender]
+                        fm = BG_TASK_FINISHED_RE.search(content)
+                        result_body = fm.group(2) if fm else hm.group(2)
+                        if _extract_command_exit_code(result_body) == 0:
+                            verified_commands.append(
+                                {
+                                    "planner_step": bg_info["planner_step"],
+                                    "result_step": step_idx,
+                                    "cmd": bg_info["cmd"],
+                                }
+                            )
+                        continue
                     if sender not in reviewer_spawns:
                         continue
                     if "content" in (step.get("truncated_fields") or []):
@@ -6274,7 +6370,7 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 if not pre_repo:
                     pre_repo = _infer_repo_from_command(cmd_line, cwd, timeout=2.0)
                 eff_settings = load_effective_settings(base_settings, pre_repo or cwd, timeout=2.0)
-                if not eff_settings.get("enabled", True):
+                if not eff_settings.get("enabled", True) or not _has_blocking_build_policies(eff_settings):
                     return {"decision": "allow"}
                 _, latest_user_text = find_latest_user_turn(transcript_path)
                 return _evaluate_pretool_run_command(
@@ -6618,13 +6714,32 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
             # Pure Q&A, docs-only edits, reverted no-op, or sealed PASS with zero unreviewed post-PASS edits.
             seal = _get_valid_pass_seal(state, scan)
             if seal is not None:
+                seal_files = _sealed_reviewed_files(seal)
                 seal_policy = _resolve_effective_policy_for_files(
                     settings,
-                    _sealed_reviewed_files(seal),
+                    seal_files,
                     repo_root=active_repo_for_scope,
                     user_text=combined_user_text,
                     worktree_roots=known_wt_roots,
                 )
+                last_edit_step_s = max(int(state.get("last_code_edit_step", -1)), scan["last_code_edit_step"])
+                max_rounds_s = max(1, int(settings.get("max_rounds", 4)))
+                build_reason_s = _evaluate_build_check_gate(
+                    state,
+                    scan,
+                    seal_policy,
+                    settings,
+                    last_edit_step_s,
+                    last_user_input,
+                    latest_user_text,
+                    sealed_check=True,
+                )
+                if build_reason_s:
+                    b_blocks = int(state.get("build_gate_blocks", 0))
+                    if b_blocks < max_rounds_s:
+                        state["build_gate_blocks"] = b_blocks + 1
+                        save_state(st_path, state)
+                        return {"decision": "continue", "reason": build_reason_s}
                 wf_reason = _evaluate_github_workflow_gate(
                     state, scan, seal_policy["settings"], cwd, latest_user_text, last_user_input
                 )

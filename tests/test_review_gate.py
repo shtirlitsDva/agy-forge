@@ -6915,6 +6915,272 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.assertEqual(out_cap, {})
 
+    def test_v21_pr4_r1_fixes_production_load_settings_sealed_build_bg_task_mcp_and_user_mandated(self) -> None:
+        _origin, main_repo, _peer = self._setup_dev_origin_and_peer()
+        self.repo = main_repo
+
+        # (1) HIGH-1 & LOW-2: Production `load_settings()` MUST NOT pollute `_explicit_workflow_keys`!
+        prod_base = review_gate.load_settings()
+        self.assertEqual(prod_base.get("_explicit_workflow_keys"), [])
+        self.assertFalse(prod_base.get("_explicit_require_review"))
+
+        for lvl in ("free", "user_mandated"):
+            (main_repo / ".agy-forge.json").write_text(
+                json.dumps({"enabled": True, "level": lvl, "scopes": [{"name": "cs", "paths": ["**/*.cs"]}]}),
+                encoding="utf-8",
+            )
+            eff_prod = review_gate.load_effective_settings(prod_base, str(main_repo))
+            p_top = review_gate._resolve_effective_policy_for_files(eff_prod, ["README_code.py"], repo_root=str(main_repo))
+            p_sc = review_gate._resolve_effective_policy_for_files(eff_prod, ["src/UI/Profile.cs"], repo_root=str(main_repo))
+            for pol in (p_top, p_sc):
+                self.assertEqual(pol["level"], lvl)
+                self.assertFalse(pol["require_review"])
+                for k in review_gate.GATED_WORKFLOW_KEYS:
+                    self.assertFalse(pol["workflow"][k], f"{lvl}: {k} should be False")
+
+        # LOW-2: `#worktree` / `#gh` override explicit `false` under `user_mandated`, and value-taking global flags match
+        (main_repo / ".agy-forge.json").write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "level": "user_mandated",
+                    "workflow": {"require_worktree": False, "require_github_pr": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        eff_um = review_gate.load_effective_settings(prod_base, str(main_repo))
+        p_um_mand = review_gate._resolve_effective_policy_for_files(
+            eff_um, ["app.py"], repo_root=str(main_repo), user_text="Do this with #worktree #gh"
+        )
+        self.assertTrue(p_um_mand["workflow"]["require_worktree"])
+        self.assertTrue(p_um_mand["workflow"]["require_github_pr"])
+        self.assertTrue(review_gate._segment_matches_command_rule(["npm", "--prefix", "app", "run", "build"], "npm run build"))
+        self.assertTrue(review_gate._segment_matches_command_rule(["cargo", "--manifest-path", "a/Cargo.toml", "build"], "cargo build"))
+        self.assertFalse(review_gate._segment_matches_command_rule(["dotnet", "test", "--filter", "build"], "dotnet build"))
+
+        # (2) LOW-1: Fast-path `PreToolUse(run_command)` skips `find_latest_user_turn` when no blocking policies exist
+        (main_repo / ".agy-forge.json").write_text(json.dumps({"enabled": True, "level": "strict"}), encoding="utf-8")
+        with mock.patch.object(review_gate, "find_latest_user_turn", side_effect=AssertionError("should not read transcript")):
+            fast_res = review_gate.handle_event(
+                self._ev(
+                    "PreToolUse",
+                    cwd=str(main_repo),
+                    toolCall={"name": "run_command", "args": {"CommandLine": json.dumps("git status")}},
+                ),
+                prod_base,
+            )
+        self.assertEqual(fast_res.get("decision"), "allow")
+
+        # (3) MEDIUM-1: Direct `mcp__<server>__<tool>` parsing & recursive nested/dict `_mcp_tool_failed`
+        self.assertTrue(review_gate._mcp_tool_failed(json.dumps({"result": {"status": "failed", "exit_code": 1}})))
+        self.assertTrue(review_gate._mcp_tool_failed(json.dumps({"error": {"code": 500, "message": "compile error"}})))
+        self.assertTrue(review_gate._mcp_tool_failed(json.dumps({"errors": ["CS1002: ; expected"]})))
+        self.assertFalse(review_gate._mcp_tool_failed(json.dumps({"result": {"status": "passed", "exit_code": 0, "errors": []}})))
+        self.assertIs(review_gate._mcp_call_matches_rule({"server": "build-queue", "tool": "compile_check"}, "compile_check"), True)
+        self.assertIs(review_gate._mcp_call_matches_rule({"server": "build-queue", "tool": "compile_check"}, "build-queue:compile_check"), True)
+        self.assertIs(review_gate._mcp_call_matches_rule({"server": "", "tool": "other"}, "compile_check"), False)
+
+        # (4) HIGH-2: `PreInvocation` seals `pass_seal` -> `Stop` MUST STILL enforce `build.required`!
+        strict_cpp_cfg = {
+            "enabled": True,
+            "level": "strict",
+            "workflow": {
+                "require_worktree": False,
+                "require_github_issue": False,
+                "require_github_pr": False,
+                "file_unrelated_issues": False,
+            },
+            "scopes": [
+                {
+                    "name": "cpp",
+                    "paths": ["**/*.cpp"],
+                    "level": "strict",
+                    "build": {
+                        "mode": "strict",
+                        "required": True,
+                        "blocked_local_commands": ["msbuild"],
+                        "mcp_tools": ["build-queue:compile_check"],
+                        "instructions": "Run MCP compile_check.",
+                    },
+                },
+                {
+                    "name": "dotnet",
+                    "paths": ["**/*.cs"],
+                    "level": "free",
+                    "build": {
+                        "mode": "free",
+                        "required": True,
+                        "allowed_local_commands": ["dotnet build"],
+                    },
+                },
+                {
+                    "name": "rust",
+                    "paths": ["**/*.rs"],
+                    "level": "free",
+                    "build": {
+                        "mode": "user_mandated",
+                        "required": True,
+                        "blocked_local_commands": ["cargo build"],
+                        "mcp_tools": ["compile_check"],
+                    },
+                },
+            ],
+        }
+        (main_repo / ".agy-forge.json").write_text(json.dumps(strict_cpp_cfg), encoding="utf-8")
+
+        # (4a) Zero builds + reviewer PASS + PreInvocation seal -> Stop MUST block with BUILD CHECK GATE!
+        self.cid = "conv-v21-r1-high2-nobuild"
+        self._start_turn("Edit EngineR1.cpp")
+        cpp_f = main_repo / "EngineR1.cpp"
+        cpp_f.write_text("int broken( { return 1; }\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=2, toolCall={"name": "write_file", "args": {"Path": json.dumps(str(cpp_f))}}),
+            prod_base,
+        )
+        steps_h2 = [
+            _main_user_step(0, "Edit EngineR1.cpp"),
+            _planner_edit_step(1, "write_file", str(cpp_f)),
+            _generic_step(2, "ok"),
+            _planner_invoke_step(3, "adversarial-reviewer", "R1", f"{review_gate.REVIEWER_SENTINEL}\nreview"),
+            _subagent_created_step(4, "rev-h2a"),
+            _subagent_reply_step(5, "rev-h2a", {"verdict": "PASS", "round": 1, "plan_gaps": 0, "counts": {"high": 0, "medium": 0, "low": 0}}),
+        ]
+        _write_jsonl(self.transcript, steps_h2)
+        review_gate.handle_event(self._ev("PreInvocation", invocationNum=0), prod_base)
+        out_h2_block = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Edit EngineR1.cpp", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            prod_base,
+        )
+        self.assertEqual(out_h2_block.get("decision"), "continue")
+        self.assertIn("BUILD CHECK GATE", out_h2_block["reason"])
+
+        # Direct `mcp__build-queue__compile_check` after block satisfies Stop!
+        steps_h2_ok = steps_h2 + [
+            {"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "mcp__build-queue__compile_check", "args": {"files": ["EngineR1.cpp"]}}]},
+            _generic_step(7, json.dumps({"result": {"status": "passed", "exit_code": 0}})),
+        ]
+        _write_jsonl(self.transcript, steps_h2_ok)
+        out_h2_pass = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Edit EngineR1.cpp", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            prod_base,
+        )
+        self.assertEqual(out_h2_pass, {})
+
+        # (4b) Passing `compile_check` BEFORE reviewer PASS + PreInvocation seal -> Stop ALLOWS immediately!
+        self.cid = "conv-v21-r1-high2-prepass"
+        self._start_turn("Edit EngineR1b.cpp")
+        cpp_f2 = main_repo / "EngineR1b.cpp"
+        cpp_f2.write_text("int ok() { return 0; }\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=2, toolCall={"name": "write_file", "args": {"Path": json.dumps(str(cpp_f2))}}),
+            prod_base,
+        )
+        steps_h2b = [
+            _main_user_step(0, "Edit EngineR1b.cpp"),
+            _planner_edit_step(1, "write_file", str(cpp_f2)),
+            _generic_step(2, "ok"),
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "mcp__build-queue__compile_check", "args": {"files": ["EngineR1b.cpp"]}}]},
+            _generic_step(4, json.dumps({"status": "passed", "exit_code": 0})),
+            _planner_invoke_step(5, "adversarial-reviewer", "R1", f"{review_gate.REVIEWER_SENTINEL}\nreview"),
+            _subagent_created_step(6, "rev-h2b"),
+            _subagent_reply_step(7, "rev-h2b", {"verdict": "PASS", "round": 1, "plan_gaps": 0, "counts": {"high": 0, "medium": 0, "low": 0}}),
+        ]
+        _write_jsonl(self.transcript, steps_h2b)
+        review_gate.handle_event(self._ev("PreInvocation", invocationNum=0), prod_base)
+        out_h2b = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Edit EngineR1b.cpp", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            prod_base,
+        )
+        self.assertEqual(out_h2b, {})
+
+        # (5) HIGH-3: Backgrounded `run_command` build MUST NOT pass while running or after exit code 1; passes on exit 0!
+        self.cid = "conv-v21-r1-high3-bg"
+        self._start_turn("Edit BgTest.cs")
+        bg_cs = main_repo / "BgTest.cs"
+        bg_cs.write_text("class BgTest {}\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=2, toolCall={"name": "write_file", "args": {"Path": json.dumps(str(bg_cs))}}),
+            prod_base,
+        )
+        steps_bg_running = [
+            _main_user_step(0, "Edit BgTest.cs"),
+            _planner_edit_step(1, "write_file", str(bg_cs)),
+            _generic_step(2, "ok"),
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("dotnet build")}}]},
+            _generic_step(4, "Tool is running as a background task with task id: conv-bg/task-1\nLog output:\nBuilding..."),
+        ]
+        _write_jsonl(self.transcript, steps_bg_running)
+        out_bg_run = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Edit BgTest.cs", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            prod_base,
+        )
+        self.assertEqual(out_bg_run.get("decision"), "continue")
+        self.assertIn("BUILD CHECK GATE", out_bg_run["reason"])
+
+        steps_bg_fail = steps_bg_running + [
+            {
+                "step_index": 5,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": '[Message] timestamp=2026-12-13T10:00:00Z sender=conv-bg/task-1 priority=HIGH content=Task id "conv-bg/task-1" finished with result:\nDuration: 15s\nCommand exited with code 1.\n\nCommand output:\nerror CS1002',
+            }
+        ]
+        _write_jsonl(self.transcript, steps_bg_fail)
+        out_bg_fail = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Edit BgTest.cs", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            prod_base,
+        )
+        self.assertEqual(out_bg_fail.get("decision"), "continue")
+        self.assertIn("BUILD CHECK GATE", out_bg_fail["reason"])
+
+        steps_bg_ok = steps_bg_fail + [
+            {"step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("dotnet build")}}]},
+            _generic_step(7, "Tool is running as a background task with task id: conv-bg/task-2\nLog output:\nBuilding..."),
+            {
+                "step_index": 8,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": '[Message] timestamp=2026-12-13T10:01:00Z sender=conv-bg/task-2 priority=HIGH content=Task id "conv-bg/task-2" finished with result:\nDuration: 14s\nCommand exited with code 0.\n\nCommand output:\nBuild succeeded.',
+            },
+        ]
+        _write_jsonl(self.transcript, steps_bg_ok)
+        out_bg_ok = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Edit BgTest.cs", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            prod_base,
+        )
+        self.assertEqual(out_bg_ok, {})
+
+        # (6) MEDIUM-2: `user_mandated` build scope + `#localbuild` accepts passing `cargo build` at `Stop`!
+        self.cid = "conv-v21-r1-med2-rust"
+        self._start_turn("Edit lib.rs #localbuild")
+        rs_f = main_repo / "lib.rs"
+        rs_f.write_text("pub fn ok() -> i32 { 1 }\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=2, toolCall={"name": "write_file", "args": {"Path": json.dumps(str(rs_f))}}),
+            prod_base,
+        )
+        steps_rs = [
+            _main_user_step(0, "Edit lib.rs #localbuild"),
+            _planner_edit_step(1, "write_file", str(rs_f)),
+            _generic_step(2, "ok"),
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("cargo build --release")}}]},
+            _generic_step(4, "Command exited with code 0.\nFinished release"),
+        ]
+        _write_jsonl(self.transcript, steps_rs)
+        out_rs = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Edit lib.rs #localbuild", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            prod_base,
+        )
+        self.assertEqual(out_rs, {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
