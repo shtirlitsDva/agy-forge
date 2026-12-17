@@ -7909,6 +7909,20 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.assertEqual(out_post_pass, {})
 
+        # (9) PR #8 Round 2 MEDIUM-1: Sibling worktree in `scan["worktree_add_events"]` under non-git parent
+        #     resolves directly to `child_repo` (not stepped out to `nongit_parent` via `_git_root_for_file`).
+        sibling_wt = nongit_parent / "child_repo_wt"
+        _git(child_repo, "worktree", "add", "-b", "feat/wt-infer", str(sibling_wt), "HEAD")
+        inferred_from_wt = review_gate._infer_active_repo_root(
+            {},
+            {"worktree_add_events": [(1, 2, str(sibling_wt), "feat/wt-infer", False, False)]},
+            str(nongit_parent),
+        )
+        self.assertEqual(
+            review_gate._norm_compare(inferred_from_wt),
+            review_gate._norm_compare(str(child_repo)),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
