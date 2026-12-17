@@ -7923,6 +7923,117 @@ class ReviewGateTests(unittest.TestCase):
             review_gate._norm_compare(str(child_repo)),
         )
 
+    def test_v22_issue9_posttool_write_edit_loads_per_repo_settings(self) -> None:
+        """Issue #9: PostToolUse(write_file/edit_file) loads per-repo settings before doc/ignore classification."""
+        nongit_parent = self.root / "nongit_p9"
+        nongit_parent.mkdir()
+        child_repo = nongit_parent / "child_repo"
+        child_repo.mkdir()
+        _git(child_repo, "init")
+        _git(child_repo, "config", "user.email", "t@t.com")
+        _git(child_repo, "config", "user.name", "t")
+        (child_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git(child_repo, "add", ".")
+        _git(child_repo, "commit", "-m", "init")
+
+        # (1) Custom doc_extensions (`.customdoc`) & custom repo-relative ignore_path_prefixes (`generated/`):
+        #     neither should advance `last_code_edit_step` or enter `tool_edits`.
+        (child_repo / ".agy-forge.json").write_text(
+            json.dumps(
+                {
+                    "doc_extensions": [".md", ".customdoc"],
+                    "ignore_path_prefixes": ["generated/"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cid = "conv-issue9-custom-doc-ignore"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Update docs and generated files")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Update docs and generated files"),
+            self.settings,
+        )
+        custom_doc = child_repo / "notes.customdoc"
+        custom_doc.write_text("doc body\n", encoding="utf-8")
+        gen_dir = child_repo / "generated"
+        gen_dir.mkdir()
+        gen_py = gen_dir / "out.py"
+        gen_py.write_text("AUTO = 1\n", encoding="utf-8")
+
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(nongit_parent),
+                stepIdx=2,
+                toolCall={"name": "write_file", "args": {"Path": json.dumps(str(custom_doc))}},
+            ),
+            self.settings,
+        )
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(nongit_parent),
+                stepIdx=4,
+                toolCall={"name": "edit_file", "args": {"Path": json.dumps(str(gen_py))}},
+            ),
+            self.settings,
+        )
+        st1 = review_gate.load_state(review_gate.state_file_path(self.cid))
+        self.assertEqual(st1.get("last_code_edit_step"), -1)
+        self.assertEqual(st1.get("tool_edits"), {})
+
+        # (2) Narrowed doc_extensions (`[".md"]`) makes `.txt` gated code -> PostToolUse records it!
+        (child_repo / ".agy-forge.json").write_text(
+            json.dumps({"doc_extensions": [".md"]}),
+            encoding="utf-8",
+        )
+        self.cid = "conv-issue9-narrowed-doc"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Edit spec.txt")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Edit spec.txt"),
+            self.settings,
+        )
+        spec_txt = child_repo / "spec.txt"
+        spec_txt.write_text("req 1\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(nongit_parent),
+                stepIdx=3,
+                toolCall={"name": "write_file", "args": {"Path": json.dumps(str(spec_txt))}},
+            ),
+            self.settings,
+        )
+        st2 = review_gate.load_state(review_gate.state_file_path(self.cid))
+        self.assertEqual(st2.get("last_code_edit_step"), 3)
+        self.assertIn(review_gate._resolve_abs(str(spec_txt)), st2.get("tool_edits") or {})
+
+        # (3) Per-repo `enabled: false` skips PostToolUse recording cleanly.
+        (child_repo / ".agy-forge.json").write_text(
+            json.dumps({"enabled": False}),
+            encoding="utf-8",
+        )
+        self.cid = "conv-issue9-disabled"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Edit app.py")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Edit app.py"),
+            self.settings,
+        )
+        app_py = child_repo / "app.py"
+        app_py.write_text("x = 2\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(nongit_parent),
+                stepIdx=5,
+                toolCall={"name": "edit_file", "args": {"Path": json.dumps(str(app_py))}},
+            ),
+            self.settings,
+        )
+        st3 = review_gate.load_state(review_gate.state_file_path(self.cid))
+        self.assertEqual(st3.get("last_code_edit_step"), -1)
+        self.assertEqual(st3.get("tool_edits"), {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
