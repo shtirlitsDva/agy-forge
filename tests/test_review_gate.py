@@ -7194,6 +7194,7 @@ class ReviewGateTests(unittest.TestCase):
             "flash_lite",
             "flash-lite",
             "flashlite",
+            "gemini-2.5-flashlite",
             "Hydrogen",
             "Gemini 4 Hydrogen",
             "Gemini 4 Hydrogen (High)",
@@ -7272,6 +7273,9 @@ class ReviewGateTests(unittest.TestCase):
             ("Standards Reviewer", "Check repo coding standards on the PR"),
             ("Spec Reviewer", "Check spec adherence"),
             ("Security Auditor", "Audit auth.py"),
+            ("Security Audit", "Check auth.py for SQL injection."),
+            ("Code Auditing", "Check data flow in worker.py."),
+            ("Code Reviewers", "Inspect changes in PR #9."),
             ("Helper", "Please perform a code review of PR #42 and report bugs."),
             ("Helper", "Review the diff in ../repo_wt for regressions."),
         ):
@@ -7346,6 +7350,29 @@ class ReviewGateTests(unittest.TestCase):
                     "action": json.dumps("model"),
                     "name": json.dumps("code-reviewer"),
                     "model": json.dumps("Hydrogen"),
+                },
+            ).get("decision"),
+            "deny",
+        )
+        self.assertEqual(
+            pre(
+                "swarm",
+                {
+                    "action": json.dumps("add"),
+                    "name": json.dumps("security-audit"),
+                    "model": json.dumps("Gemini 4 Hydrogen"),
+                    "brief": json.dumps("Check auth.py for auth bypasses."),
+                },
+            ).get("decision"),
+            "deny",
+        )
+        self.assertEqual(
+            pre(
+                "swarm",
+                {
+                    "action": json.dumps("model"),
+                    "name": json.dumps("code-reviewers"),
+                    "model": json.dumps("Gemini 4 Hydrogen"),
                 },
             ).get("decision"),
             "deny",

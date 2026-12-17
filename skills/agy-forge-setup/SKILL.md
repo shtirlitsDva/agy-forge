@@ -129,6 +129,11 @@ Do **not** ask 10 separate questions. Based on Step 1's findings, present a sing
 - `"free"`: workflow/review gates off unless explicitly overridden (`#strict` / `#review`); for `build.mode`, local builds are allowed and satisfy `build.required: true` alongside `mcp_tools`.
 - When edits touch multiple scopes, the **most restrictive** scope level wins (`strict > user_mandated > free`), and every modified scope with `build.required: true` must pass its build verification.
 
+#### Model-Tier Enforcement (Gemini 4 Neon Minimum — NEVER Hydrogen / Lighter Models)
+- **Reviews MUST run on Gemini 4 Neon at minimum** (or **Gemini 4 Carbon** / equivalent frontier reasoning tier — `Model: "inherit"` on Neon/Carbon or `"pro"` in `invoke_subagent`; omit `model` or pin `Gemini 4 Neon` / `Gemini 4 Carbon` in `swarm`).
+- **Lighter models (`Gemini 4 Hydrogen`, `flash`, `flash_lite`, `haiku`, `mini`, `nano`) are strictly restricted to simple, mechanical tasks ONLY** — never reviewing complex code, auditing specs/plans, or performing adversarial/security/architecture reviews.
+- **`enforce_reviewer_model_tier: true` (default):** stays active across all allowance levels (`strict`, `user_mandated`, `free`) — `PreToolUse` deterministically blocks lighter-model reviewers in `invoke_subagent` and `swarm`, and `Stop` rejects lighter-model verdicts. Never set `reviewer_model` to a lighter model or disable `enforce_reviewer_model_tier` during setup unless explicitly instructed by the user.
+
 ## Step 4: Confirm Cleanly
 
 Report the written `.agy-forge.json` path, active effective rules in a compact 4-line summary, and whether the `agy-discovered` label is ready.
