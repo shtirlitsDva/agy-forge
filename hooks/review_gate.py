@@ -556,9 +556,6 @@ def _infer_active_repo_root(
         + list((scan or {}).get("edit_paths") or [])
         + list((scan or {}).get("all_edit_paths") or [])
     )
-    for ev_wt in (scan or {}).get("worktree_add_events") or []:
-        if isinstance(ev_wt, (list, tuple)) and len(ev_wt) >= 3 and ev_wt[2]:
-            edit_candidates.append(str(ev_wt[2]))
     for p in edit_candidates:
         abs_p = _resolve_abs(str(p), cwd)
         if not abs_p:
@@ -568,6 +565,19 @@ def _infer_active_repo_root(
             res = _resolve_main_repo_root(f_repo, timeout=timeout)
             if res:
                 return res
+    for ev_wt in (scan or {}).get("worktree_add_events") or []:
+        if isinstance(ev_wt, (list, tuple)) and len(ev_wt) >= 3 and ev_wt[2]:
+            abs_wt = _resolve_abs(str(ev_wt[2]), cwd)
+            if not abs_wt:
+                continue
+            res = _resolve_main_repo_root(abs_wt, timeout=timeout)
+            if res:
+                return res
+            f_repo = _git_root_for_file(abs_wt, repo_cache, timeout=timeout)
+            if f_repo:
+                res = _resolve_main_repo_root(f_repo, timeout=timeout)
+                if res:
+                    return res
     return ""
 
 
