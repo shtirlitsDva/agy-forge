@@ -6434,6 +6434,42 @@ def _evaluate_github_workflow_gate(
     )
 
 
+def _scan_and_reload_repo_settings(
+    transcript_path: str,
+    turn_start: int,
+    base_settings: dict[str, Any],
+    settings: dict[str, Any],
+    state: dict[str, Any],
+    repo_hint: str,
+    cwd: str,
+    artifact_dir: str,
+    *,
+    last_user_input: str = "",
+    latest_user_text: str = "",
+    check_skip_tokens: bool = False,
+    timeout: float = 2.0,
+) -> tuple[dict[str, Any], dict[str, Any], str, bool]:
+    """Scan transcript, re-resolve per-repo settings for non-git cwd, and re-scan if settings changed.
+
+    Returns (scan, effective_settings, inferred_repo, should_skip).
+    """
+    scan = scan_transcript_reviews(transcript_path, turn_start, settings, artifact_dir, cwd=cwd)
+    inferred_repo = _infer_active_repo_root(state, scan, cwd, timeout=timeout)
+    if inferred_repo and _norm_compare(inferred_repo) != _norm_compare(repo_hint):
+        reloaded = load_effective_settings(base_settings, inferred_repo, timeout=timeout)
+        if not reloaded.get("enabled", True):
+            return scan, reloaded, inferred_repo, True
+        if check_skip_tokens and (
+            _has_skip_token(last_user_input, reloaded) or _has_skip_token(latest_user_text, reloaded)
+        ):
+            return scan, reloaded, inferred_repo, True
+        changed = reloaded != settings
+        settings = reloaded
+        if changed:
+            scan = scan_transcript_reviews(transcript_path, turn_start, settings, artifact_dir, cwd=cwd)
+    return scan, settings, inferred_repo, False
+
+
 def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> dict[str, Any]:
     event = str(ev.get("hookEventName") or "")
     base_settings = load_settings() if settings is None else _merge_typed_settings(DEFAULT_SETTINGS, settings)
@@ -6604,7 +6640,19 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
         # Mid-turn / wakeup invocation: stamp any newly arrived verified reviewer verdicts
         # with the live code fingerprint (and seal valid PASS verdicts while worktrees exist).
         turn_start = int(state.get("turn_start_step", 0))
-        scan = scan_transcript_reviews(transcript_path, turn_start, settings, artifact_dir, cwd=cwd)
+        scan, settings, _inferred_repo, skip_turn = _scan_and_reload_repo_settings(
+            transcript_path,
+            turn_start,
+            base_settings,
+            settings,
+            state,
+            repo_hint,
+            cwd,
+            artifact_dir,
+            timeout=2.0,
+        )
+        if skip_turn:
+            return {}
         if scan["last_code_edit_step"] > int(state.get("last_code_edit_step", -1)):
             state["last_code_edit_step"] = scan["last_code_edit_step"]
         if scan["verdicts"]:
@@ -6879,15 +6927,23 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
             state = _init_turn_state(cid, cwd, latest_user_step, settings, artifact_dir, git_timeout=8.0)
 
         turn_start = int(state.get("turn_start_step", 0))
-        scan = scan_transcript_reviews(transcript_path, turn_start, settings, artifact_dir, cwd=cwd)
-        # Re-resolve per-repo `.agy-forge.json` from edited files/worktrees when cwd is a non-git parent dir (PR2 MEDIUM-3).
-        inferred_repo = _infer_active_repo_root(state, scan, cwd, timeout=2.0)
-        if inferred_repo and inferred_repo != repo_hint:
-            settings = load_effective_settings(base_settings, inferred_repo, timeout=2.0)
-            if not settings.get("enabled", True):
-                return {}
-            if _has_skip_token(last_user_input, settings) or _has_skip_token(latest_user_text, settings):
-                return {}
+        # Re-resolve per-repo `.agy-forge.json` from edited files/worktrees when cwd is a non-git parent dir (PR2 MEDIUM-3 / #7).
+        scan, settings, inferred_repo, skip_turn = _scan_and_reload_repo_settings(
+            transcript_path,
+            turn_start,
+            base_settings,
+            settings,
+            state,
+            repo_hint,
+            cwd,
+            artifact_dir,
+            last_user_input=last_user_input,
+            latest_user_text=latest_user_text,
+            check_skip_tokens=True,
+            timeout=2.0,
+        )
+        if skip_turn:
+            return {}
         changes = compute_active_code_changes(
             cwd, state, scan, settings, artifact_dir, git_timeout=8.0
         )

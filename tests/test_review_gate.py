@@ -7518,6 +7518,265 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.assertEqual(out_pass, {})
 
+    def test_v22_issue7_nongit_cwd_reloads_repo_settings_and_rescans_transcript(self) -> None:
+        """Issue #7: Stop & PreInvocation re-run scan_transcript_reviews after reloading per-repo settings for non-git cwd."""
+        nongit_parent = self.root / "nongit_parent"
+        nongit_parent.mkdir()
+        child_repo = nongit_parent / "child_repo"
+        child_repo.mkdir()
+        _git(child_repo, "init")
+        _git(child_repo, "config", "user.email", "t@t.com")
+        _git(child_repo, "config", "user.name", "t")
+        app_py = child_repo / "app.py"
+        app_py.write_text("def f(): return 1\n", encoding="utf-8")
+        _git(child_repo, "add", ".")
+        _git(child_repo, "commit", "-m", "init")
+
+        # Per-repo config overrides transcript-parsing settings not present in global defaults:
+        # custom reviewer_type_names, fail_on_plan_gaps=False, custom doc_extensions, custom skip_tokens.
+        (child_repo / ".agy-forge.json").write_text(
+            json.dumps(
+                {
+                    "reviewer_type_names": ["custom-auditor"],
+                    "fail_on_plan_gaps": False,
+                    "doc_extensions": [".md", ".customdoc"],
+                    "skip_tokens": ["#customskip"],
+                    "workflow": {
+                        "require_worktree": False,
+                        "require_github_issue": False,
+                        "require_github_pr": False,
+                        "file_unrelated_issues": False,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # (1) Custom reviewer_type_names + fail_on_plan_gaps=False honored by BOTH PreInvocation & Stop!
+        self.cid = "conv-issue7-custom-reviewer"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Edit child_repo/app.py")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Edit child_repo/app.py"),
+            self.settings,
+        )
+        app_py.write_text("def f(): return 2\n", encoding="utf-8")
+        steps_rev = [
+            _main_user_step(0, "Edit child_repo/app.py"),
+            _planner_edit_step(1, str(app_py), "write_file"),
+            _generic_step(2, "ok"),
+            _planner_invoke_step(
+                3,
+                "custom-auditor",
+                "Domain Checker",
+                f"{review_gate.REVIEWER_SENTINEL}\nAudit app.py",
+                model="inherit",
+            ),
+            _subagent_created_step(4, "rev-custom-1"),
+            _subagent_reply_step(
+                5,
+                "rev-custom-1",
+                {"verdict": "PASS", "round": 1, "plan_gaps": 1, "counts": {"high": 0, "medium": 0, "low": 0}},
+            ),
+        ]
+        _write_jsonl(self.transcript, steps_rev)
+        # PreInvocation wakeup from non-git parent must reload child_repo config, rescan, and seal the PASS!
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Edit child_repo/app.py"),
+            self.settings,
+        )
+        saved_state = review_gate.load_state(review_gate.state_file_path(self.cid))
+        self.assertIsNotNone(saved_state.get("pass_seal"), "PreInvocation should seal PASS under reloaded per-repo settings")
+
+        out_stop = review_gate.handle_event(
+            self._ev(
+                "Stop",
+                cwd=str(nongit_parent),
+                lastUserInput="Edit child_repo/app.py",
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+            ),
+            self.settings,
+        )
+        self.assertEqual(out_stop, {})
+
+        # (2) Fresh Stop without prior PreInvocation seal also reloads & rescans cleanly!
+        self.cid = "conv-issue7-stop-only-rescan"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Edit child_repo/app.py")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Edit child_repo/app.py"),
+            self.settings,
+        )
+        _write_jsonl(self.transcript, steps_rev)
+        with mock.patch.object(
+            review_gate, "scan_transcript_reviews", wraps=review_gate.scan_transcript_reviews
+        ) as spy_rescan:
+            out_stop2 = review_gate.handle_event(
+                self._ev(
+                    "Stop",
+                    cwd=str(nongit_parent),
+                    lastUserInput="Edit child_repo/app.py",
+                    terminationReason="NO_TOOL_CALL",
+                    fullyIdle=True,
+                ),
+                self.settings,
+            )
+            self.assertEqual(out_stop2, {})
+            self.assertEqual(spy_rescan.call_count, 2)
+
+        # (3) Custom doc_extensions in child_repo/.agy-forge.json excludes .customdoc after rescan!
+        self.cid = "conv-issue7-custom-doc"
+        custom_doc = child_repo / "notes.customdoc"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Update notes.customdoc")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Update notes.customdoc"),
+            self.settings,
+        )
+        custom_doc.write_text("documentation notes\n", encoding="utf-8")
+        steps_doc = [
+            _main_user_step(0, "Update notes.customdoc"),
+            _planner_edit_step(1, str(custom_doc), "write_file"),
+            _generic_step(2, "ok"),
+        ]
+        _write_jsonl(self.transcript, steps_doc)
+        out_doc = review_gate.handle_event(
+            self._ev(
+                "Stop",
+                cwd=str(nongit_parent),
+                lastUserInput="Update notes.customdoc",
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+            ),
+            self.settings,
+        )
+        self.assertEqual(out_doc, {})
+
+        # (4) Custom skip_tokens in child_repo/.agy-forge.json skips without unnecessary second scan!
+        self.cid = "conv-issue7-custom-skip"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Quick edit #customskip")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Quick edit #customskip"),
+            self.settings,
+        )
+        app_py.write_text("def f(): return 3\n", encoding="utf-8")
+        steps_skip = [
+            _main_user_step(0, "Quick edit #customskip"),
+            _planner_edit_step(1, str(app_py), "write_file"),
+            _generic_step(2, "ok"),
+        ]
+        _write_jsonl(self.transcript, steps_skip)
+        with mock.patch.object(
+            review_gate, "scan_transcript_reviews", wraps=review_gate.scan_transcript_reviews
+        ) as spy_scan:
+            out_skip = review_gate.handle_event(
+                self._ev(
+                    "Stop",
+                    cwd=str(nongit_parent),
+                    lastUserInput="Quick edit #customskip",
+                    terminationReason="NO_TOOL_CALL",
+                    fullyIdle=True,
+                ),
+                self.settings,
+            )
+            self.assertEqual(out_skip, {})
+            self.assertEqual(spy_scan.call_count, 1)
+
+        # (5) Repo with NO `.agy-forge.json` does not wastefully rescan (`call_count == 1`) and still blocks unreviewed code.
+        plain_repo = nongit_parent / "plain_repo"
+        plain_repo.mkdir()
+        _git(plain_repo, "init")
+        _git(plain_repo, "config", "user.email", "t@t.com")
+        _git(plain_repo, "config", "user.name", "t")
+        plain_py = plain_repo / "main.py"
+        plain_py.write_text("x = 1\n", encoding="utf-8")
+        _git(plain_repo, "add", ".")
+        _git(plain_repo, "commit", "-m", "init")
+
+        self.cid = "conv-issue7-plain-no-rescan"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Edit plain_repo/main.py")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Edit plain_repo/main.py"),
+            self.settings,
+        )
+        plain_py.write_text("x = 2\n", encoding="utf-8")
+        _write_jsonl(
+            self.transcript,
+            [
+                _main_user_step(0, "Edit plain_repo/main.py"),
+                _planner_edit_step(1, str(plain_py), "write_file"),
+                _generic_step(2, "ok"),
+            ],
+        )
+        with mock.patch.object(
+            review_gate, "scan_transcript_reviews", wraps=review_gate.scan_transcript_reviews
+        ) as spy_plain:
+            out_plain = review_gate.handle_event(
+                self._ev(
+                    "Stop",
+                    cwd=str(nongit_parent),
+                    lastUserInput="Edit plain_repo/main.py",
+                    terminationReason="NO_TOOL_CALL",
+                    fullyIdle=True,
+                ),
+                self.settings,
+            )
+            self.assertEqual(out_plain.get("decision"), "continue")
+            self.assertEqual(spy_plain.call_count, 1)
+
+        # (6) Repo explicitly opting out of `enforce_reviewer_model_tier` via `.agy-forge.json` is honored after rescan.
+        (child_repo / ".agy-forge.json").write_text(
+            json.dumps(
+                {
+                    "enforce_reviewer_model_tier": False,
+                    "workflow": {
+                        "require_worktree": False,
+                        "require_github_issue": False,
+                        "require_github_pr": False,
+                        "file_unrelated_issues": False,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cid = "conv-issue7-model-tier-optout"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Edit child_repo/app.py")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Edit child_repo/app.py"),
+            self.settings,
+        )
+        app_py.write_text("def f(): return 4\n", encoding="utf-8")
+        _write_jsonl(
+            self.transcript,
+            [
+                _main_user_step(0, "Edit child_repo/app.py"),
+                _planner_edit_step(1, str(app_py), "write_file"),
+                _generic_step(2, "ok"),
+                _planner_invoke_step(
+                    3,
+                    "adversarial-reviewer",
+                    "Hostile Adversarial Reviewer (Round 1)",
+                    f"{review_gate.REVIEWER_SENTINEL}\nReview app.py",
+                    model="flash",
+                ),
+                _subagent_created_step(4, "rev-optout-1"),
+                _subagent_reply_step(
+                    5,
+                    "rev-optout-1",
+                    {"verdict": "PASS", "round": 1, "plan_gaps": 0, "counts": {"high": 0, "medium": 0, "low": 0}},
+                ),
+            ],
+        )
+        out_optout = review_gate.handle_event(
+            self._ev(
+                "Stop",
+                cwd=str(nongit_parent),
+                lastUserInput="Edit child_repo/app.py",
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+            ),
+            self.settings,
+        )
+        self.assertEqual(out_optout, {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
