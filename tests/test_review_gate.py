@@ -7777,6 +7777,138 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.assertEqual(out_optout, {})
 
+        # (7) PR #8 MEDIUM-1: Narrowed `doc_extensions` (e.g. `[".md"]` so `.txt` is gated code)
+        #     still discovers `child_repo` via `scan["all_edit_paths"]` and blocks unreviewed Stop!
+        (child_repo / ".agy-forge.json").write_text(
+            json.dumps(
+                {
+                    "doc_extensions": [".md"],
+                    "workflow": {
+                        "require_worktree": False,
+                        "require_github_issue": False,
+                        "require_github_pr": False,
+                        "file_unrelated_issues": False,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cid = "conv-issue7-narrowed-doc-ext"
+        spec_txt = child_repo / "spec.txt"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Edit spec.txt")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Edit spec.txt"),
+            self.settings,
+        )
+        spec_txt.write_text("requirement 1\n", encoding="utf-8")
+        _write_jsonl(
+            self.transcript,
+            [
+                _main_user_step(0, "Edit spec.txt"),
+                _planner_edit_step(1, str(spec_txt), "write_file"),
+                _generic_step(2, "ok"),
+            ],
+        )
+        out_narrow = review_gate.handle_event(
+            self._ev(
+                "Stop",
+                cwd=str(nongit_parent),
+                lastUserInput="Edit spec.txt",
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+            ),
+            self.settings,
+        )
+        self.assertEqual(out_narrow.get("decision"), "continue")
+        self.assertIn("spec.txt", out_narrow.get("reason", ""))
+
+        # (8) PR #8 MEDIUM-2: `PostToolUse(invoke_subagent)` from non-git parent reloads per-repo
+        #     `doc_extensions` & `reviewer_type_names` before computing `spawn_fingerprints` so
+        #     `spawn_fp == live_fp` and valid PASS is accepted at Stop!
+        (child_repo / ".agy-forge.json").write_text(
+            json.dumps(
+                {
+                    "doc_extensions": [".md", ".customdoc"],
+                    "reviewer_type_names": ["custom-auditor"],
+                    "workflow": {
+                        "require_worktree": False,
+                        "require_github_issue": False,
+                        "require_github_pr": False,
+                        "file_unrelated_issues": False,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.cid = "conv-issue7-posttool-invoke-rescan"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Edit app.py and notes.customdoc")])
+        review_gate.handle_event(
+            self._ev(
+                "PreInvocation",
+                cwd=str(nongit_parent),
+                invocationNum=0,
+                lastUserInput="Edit app.py and notes.customdoc",
+            ),
+            self.settings,
+        )
+        app_py.write_text("def f(): return 5\n", encoding="utf-8")
+        custom_doc.write_text("custom doc v2\n", encoding="utf-8")
+        steps_post_inv = [
+            _main_user_step(0, "Edit app.py and notes.customdoc"),
+            _planner_edit_step(1, str(app_py), "write_file"),
+            _generic_step(2, "ok"),
+            _planner_edit_step(3, str(custom_doc), "write_file"),
+            _generic_step(4, "ok"),
+            _planner_invoke_step(
+                5,
+                "custom-auditor",
+                "Domain Checker",
+                f"{review_gate.REVIEWER_SENTINEL}\nAudit app.py",
+                model="inherit",
+            ),
+            _subagent_created_step(6, "rev-post-inv-1"),
+        ]
+        _write_jsonl(self.transcript, steps_post_inv)
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(nongit_parent),
+                stepIdx=6,
+                toolCall={
+                    "name": "invoke_subagent",
+                    "args": {
+                        "TypeName": json.dumps("custom-auditor"),
+                        "Role": json.dumps("Domain Checker"),
+                        "Model": json.dumps("inherit"),
+                        "Prompt": json.dumps(f"{review_gate.REVIEWER_SENTINEL}\nAudit app.py"),
+                    },
+                },
+            ),
+            self.settings,
+        )
+        st_post = review_gate.load_state(review_gate.state_file_path(self.cid))
+        self.assertIn("6", st_post.get("spawn_fingerprints") or {})
+
+        steps_post_inv_done = steps_post_inv + [
+            _subagent_reply_step(
+                7,
+                "rev-post-inv-1",
+                {"verdict": "PASS", "round": 1, "plan_gaps": 0, "counts": {"high": 0, "medium": 0, "low": 0}},
+            ),
+        ]
+        _write_jsonl(self.transcript, steps_post_inv_done)
+        out_post_pass = review_gate.handle_event(
+            self._ev(
+                "Stop",
+                cwd=str(nongit_parent),
+                lastUserInput="Edit app.py and notes.customdoc",
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+            ),
+            self.settings,
+        )
+        self.assertEqual(out_post_pass, {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
