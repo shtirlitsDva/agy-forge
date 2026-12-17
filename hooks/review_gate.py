@@ -5,9 +5,13 @@ Antigravity agents (CLI, App, IDE) using Antigravity's native hook contract:
 - PreInvocation: initializes/resets turn baseline ONLY when a new USER_EXPLICIT
   turn starts (never on subagent/task wakeups or Stop continuations); stamps
   newly arrived verified reviewer verdicts with the live code fingerprint.
-- PreToolUse (write_file|edit_file): denies file mutations inside the read-only
-  adversarial reviewer subagent, and denies tampering with gate state files.
-  Always emits explicit {"decision": "allow"} when permitting a tool call.
+- PreToolUse (write_file|edit_file|run_command|invoke_subagent|swarm): denies
+  file mutations inside the read-only adversarial reviewer subagent, denies
+  tampering with gate state files / unauthorized `.agy-forge.json`, enforces
+  worktree & build-mode guards, and denies spawning/assigning reviewer or
+  auditor subagents/swarm workers on forbidden lighter models (Hydrogen / flash
+  / flash_lite / etc.). Always emits explicit {"decision": "allow"} when
+  permitting a tool call.
 - PostToolUse (write_file|edit_file|invoke_subagent|run_command): records
   successful code edits (ignoring failed tool calls), tracks agent-owned git
   worktrees, and captures spawn-time code fingerprints for verified
@@ -139,6 +143,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     ],
     "reviewer_type_names": ["adversarial-reviewer"],
     "reviewer_model": "inherit",
+    "enforce_reviewer_model_tier": True,
+    "reviewer_blocked_models": [
+        "flash",
+        "flash_lite",
+        "flash-lite",
+        "hydrogen",
+        "haiku",
+        "mini",
+        "nano",
+        "lite",
+    ],
     "fail_on_plan_gaps": True,
     "block_reviewer_writes": True,
 }
@@ -5387,7 +5402,65 @@ def find_latest_user_turn(transcript_path: str) -> tuple[int, str]:
     return latest_idx, latest_content
 
 
-def _is_reviewer_invocation(args: dict[str, Any], settings: dict[str, Any]) -> bool:
+_REVIEWER_LABEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(review(?:er|ing|s)?|auditor?s?|adversarial|hostile)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_REVIEW_TASK_PROMPT_RE = re.compile(
+    r"(?:"
+    r"\b(?:perform|run|conduct|execute|do)\s+(?:a\s+|an\s+|the\s+)?(?:[\w-]+\s+){0,2}"
+    r"(?:code|pr|pull\s+request|diff|adversarial|security|architecture|spec|standards|plan[- ]adherence)\s+(?:review|audit)\b|"
+    r"(?:^|[\n\r.:;]\s*)(?:you\s+are|act\s+as)\s+(?:a\s+|an\s+)?(?:[\w-]+\s+){0,3}(?:reviewer|auditor)\b|"
+    r"(?:^|[\n\r.:;]\s*)(?:please\s+)?(?:review|audit)\s+(?:the\s+|this\s+|these\s+|our\s+)?"
+    r"(?:diff|pr|pull\s+request|code(?:\s+changes?)?|changes|patch|implementation|branch|commit)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_blocked_lighter_model(model_str: str, settings: dict[str, Any]) -> bool:
+    """Return True if model_str names a lighter/fast model tier forbidden for code reviews."""
+    raw = (model_str or "").strip().lower()
+    if not raw or raw in ("inherit", "default"):
+        return False
+    tokens = {t for t in re.split(r"[^a-z0-9]+", raw) if t}
+    hyphen_norm = re.sub(r"[^a-z0-9]+", "-", raw).strip("-")
+    compact_norm = re.sub(r"[^a-z0-9]+", "", raw)
+    blocked_list = settings.get("reviewer_blocked_models")
+    if not isinstance(blocked_list, list):
+        blocked_list = DEFAULT_SETTINGS["reviewer_blocked_models"]
+    for entry in blocked_list:
+        if not isinstance(entry, str):
+            continue
+        pat = entry.strip().lower()
+        if not pat:
+            continue
+        pat_tokens = [t for t in re.split(r"[^a-z0-9]+", pat) if t]
+        if not pat_tokens:
+            continue
+        if len(pat_tokens) == 1:
+            if pat_tokens[0] in tokens:
+                return True
+        else:
+            pat_hyphen = "-".join(pat_tokens)
+            if (
+                hyphen_norm == pat_hyphen
+                or f"-{pat_hyphen}-" in f"-{hyphen_norm}-"
+                or compact_norm == "".join(pat_tokens)
+            ):
+                return True
+    return False
+
+
+def _effective_reviewer_model(settings: dict[str, Any]) -> str:
+    """Return configured reviewer_model, sanitizing forbidden lighter models back to 'inherit'."""
+    model = str(settings.get("reviewer_model") or "inherit").strip() or "inherit"
+    if settings.get("enforce_reviewer_model_tier", True) and _is_blocked_lighter_model(model, settings):
+        return "inherit"
+    return model
+
+
+def _is_reviewer_invocation_shape(args: dict[str, Any], settings: dict[str, Any]) -> bool:
     """Require BOTH the reviewer sentinel (arming PreToolUse read-only guard) AND reviewer type/role."""
     type_name = _unquote_arg(args.get("TypeName") or args.get("typeName") or "").lower()
     role = _unquote_arg(args.get("Role") or args.get("role") or "").lower()
@@ -5403,6 +5476,104 @@ def _is_reviewer_invocation(args: dict[str, Any], settings: dict[str, Any]) -> b
         if kw and kw.lower() in role:
             return True
     return False
+
+
+def _is_reviewer_invocation(args: dict[str, Any], settings: dict[str, Any]) -> bool:
+    """Require reviewer sentinel, reviewer type/role, and a non-blocked (Neon+) model tier."""
+    if not _is_reviewer_invocation_shape(args, settings):
+        return False
+    if settings.get("enforce_reviewer_model_tier", True):
+        model_arg = _unquote_arg(args.get("Model") or args.get("model") or "")
+        if _is_blocked_lighter_model(model_arg, settings):
+            return False
+    return True
+
+
+def _is_review_subagent_call(args: dict[str, Any], settings: dict[str, Any]) -> bool:
+    """Return True if an invoke_subagent call targets any code/spec/adversarial review or audit."""
+    type_name = _unquote_arg(args.get("TypeName") or args.get("typeName") or "").strip()
+    role = _unquote_arg(args.get("Role") or args.get("role") or "").strip()
+    prompt = _unquote_arg(args.get("Prompt") or args.get("prompt") or "")
+
+    if REVIEWER_SENTINEL in prompt:
+        return True
+    type_low = type_name.lower()
+    role_low = role.lower()
+    type_names = {t.lower() for t in settings.get("reviewer_type_names", []) if isinstance(t, str) and t}
+    if type_low and (type_low in type_names or _REVIEWER_LABEL_RE.search(type_low)):
+        return True
+    for kw in settings.get("reviewer_role_keywords", []):
+        if isinstance(kw, str) and kw and kw.lower() in role_low:
+            return True
+    if role_low and _REVIEWER_LABEL_RE.search(role_low):
+        return True
+    if prompt and _REVIEW_TASK_PROMPT_RE.search(prompt[:600]):
+        return True
+    return False
+
+
+def _is_review_swarm_call(args: dict[str, Any], settings: dict[str, Any]) -> bool:
+    """Return True if a swarm add/model call targets a code/spec/adversarial reviewer worker."""
+    action = _unquote_arg(args.get("action") or args.get("Action") or "").strip().lower()
+    if action not in ("add", "model"):
+        return False
+    name = _unquote_arg(args.get("name") or args.get("Name") or "").strip().lower()
+    brief = _unquote_arg(args.get("brief") or args.get("Brief") or "")
+    type_names = {t.lower() for t in settings.get("reviewer_type_names", []) if isinstance(t, str) and t}
+    if name and (name in type_names or _REVIEWER_LABEL_RE.search(name)):
+        return True
+    for kw in settings.get("reviewer_role_keywords", []):
+        if isinstance(kw, str) and kw and kw.lower() in name:
+            return True
+    if action == "add" and brief:
+        if REVIEWER_SENTINEL in brief or _REVIEW_TASK_PROMPT_RE.search(brief[:600]):
+            return True
+    return False
+
+
+def _evaluate_pretool_model_tier(
+    tool_name: str,
+    args: dict[str, Any],
+    eff_settings: dict[str, Any],
+) -> dict[str, Any]:
+    """Deterministically deny spawning/switching reviewers onto lighter models (Hydrogen/flash/etc.)."""
+    if not eff_settings.get("enabled", True) or not eff_settings.get("enforce_reviewer_model_tier", True):
+        return {"decision": "allow"}
+
+    if tool_name == "invoke_subagent":
+        model_arg = _unquote_arg(args.get("Model") or args.get("model") or "")
+        if _is_review_subagent_call(args, eff_settings) and _is_blocked_lighter_model(model_arg, eff_settings):
+            rec_model = _effective_reviewer_model(eff_settings)
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[AGY-FORGE MODEL-TIER GUARD] Spawning a reviewer/auditor subagent on lighter model `{model_arg}` is strictly forbidden.\n"
+                    "Policy:\n"
+                    "- Code, diff, PR, spec, architecture, security, and adversarial reviews MUST run on Gemini 4 Neon at minimum "
+                    "(or Gemini 4 Carbon / equivalent frontier reasoning tier).\n"
+                    "- Lighter models (Hydrogen, `flash`, `flash_lite`, `haiku`, `mini`, `nano`) are strictly restricted to simple, mechanical tasks ONLY — "
+                    "never reviewing complex code.\n"
+                    "Required action:\n"
+                    f"- Re-invoke this reviewer with `Model: \"{rec_model}\"` (when running on Neon/Carbon) or `Model: \"pro\"`."
+                ),
+            }
+    elif tool_name == "swarm":
+        model_arg = _unquote_arg(args.get("model") or args.get("Model") or "")
+        if _is_review_swarm_call(args, eff_settings) and _is_blocked_lighter_model(model_arg, eff_settings):
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[AGY-FORGE MODEL-TIER GUARD] Assigning lighter model `{model_arg}` to a swarm reviewer/auditor worker is strictly forbidden.\n"
+                    "Policy:\n"
+                    "- Code, diff, PR, spec, architecture, security, and adversarial reviews MUST run on Gemini 4 Neon at minimum "
+                    "(or Gemini 4 Carbon / equivalent frontier reasoning tier).\n"
+                    "- Lighter models (Hydrogen, `flash`, `flash_lite`, `haiku`, `mini`, `nano`) are strictly restricted to simple, mechanical tasks ONLY — "
+                    "never reviewing complex code.\n"
+                    "Required action:\n"
+                    "- Omit `model` (when the coordinator runs on Neon/Carbon) or explicitly pin at least `Gemini 4 Neon` (or `Gemini 4 Carbon`)."
+                ),
+            }
+    return {"decision": "allow"}
 
 
 def _strict_nonneg_int(val: Any) -> int | None:
@@ -5519,6 +5690,7 @@ def scan_transcript_reviews(
         "has_non_readonly_command": False,
         "has_head_mutating_command": False,
         "reviewer_spawns": {},  # cid -> {"spawn_step": int, "result_step": int}
+        "rejected_lighter_model_reviewers": [],  # list of {"step": int, "model": str}
         "verdicts": [],  # list of {reply_step, spawn_step, result_step, sender, ...parsed}
     }
     read_path = _preferred_transcript_path(transcript_path)
@@ -5583,7 +5755,13 @@ def scan_transcript_reviews(
                             )
                             pending_tools.append((step_idx, name, payload_rc))
                         elif name == "invoke_subagent":
+                            is_shape = _is_reviewer_invocation_shape(args, settings)
                             is_rev = _is_reviewer_invocation(args, settings)
+                            if step_idx >= turn_start_step and is_shape and not is_rev:
+                                bad_model = _unquote_arg(args.get("Model") or args.get("model") or "")
+                                result["rejected_lighter_model_reviewers"].append(
+                                    {"step": step_idx, "model": bad_model}
+                                )
                             pending_tools.append((step_idx, name, is_rev))
                         elif step_idx >= turn_start_step and (
                             name == "call_mcp_tool" or (name and name not in _BUILTIN_NON_MCP_TOOLS)
@@ -6376,6 +6554,13 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 return _evaluate_pretool_run_command(
                     cmd_line, eff_settings, last_user_input, latest_user_text
                 )
+        elif tool_name in ("invoke_subagent", "swarm"):
+            pre_repo = _resolve_main_repo_root(cwd, timeout=2.0) if cwd else ""
+            if not pre_repo and cid:
+                pre_state = load_state(state_file_path(cid))
+                pre_repo = _infer_active_repo_root(pre_state, None, cwd, timeout=2.0)
+            eff_settings = load_effective_settings(base_settings, pre_repo or cwd, timeout=2.0)
+            return _evaluate_pretool_model_tier(tool_name, args, eff_settings)
         return {"decision": "allow"}
 
     # Subagents never enter the top-level review gate (prevents recursion).
@@ -6854,6 +7039,12 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
 
         all_verdicts = sorted(cycle_verdicts, key=lambda v: int(v["reply_step"]))
         latest_any = all_verdicts[-1] if all_verdicts else None
+        rejected_lighter = [
+            r
+            for r in (scan.get("rejected_lighter_model_reviewers") or [])
+            if int(r.get("step", -1)) > last_edit_step and int(r.get("step", -1)) > min_spawn_step
+        ]
+        latest_rejected = rejected_lighter[-1] if rejected_lighter else None
 
         if latest_match and not latest_match["passed"]:
             cause = (
@@ -6862,6 +7053,15 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 f"PLAN_GAPS={latest_match['plan_gaps']}, LOW={latest_match['low']}. "
                 "Fix all HIGH, MEDIUM, and plan-gap findings (plus concrete low-risk LOWs on round 1), "
                 "then run a fresh adversarial-reviewer subagent round."
+            )
+        elif latest_rejected and (
+            latest_any is None or int(latest_rejected["step"]) > int(latest_any["spawn_step"])
+        ):
+            bad_m = latest_rejected.get("model") or "lighter model"
+            cause = (
+                f"Reviewer subagent launched with forbidden lighter model `{bad_m}` was REJECTED for current code ({fingerprint}). "
+                "Code reviews MUST run on Gemini 4 Neon at minimum (never Hydrogen / `flash` / `flash_lite`). "
+                "Lighter models are strictly for mechanical tasks only. Stage a fresh reviewer on Neon+."
             )
         elif latest_any:
             prev_fp = latest_any.get("spawn_fingerprint") or latest_any.get("reply_fingerprint") or "none"
@@ -6880,7 +7080,7 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
             shown_files += f", ... (+{len(code_files) - 12} more)"
 
         next_round = max(completed_rounds + 1, blocks + 1)
-        reviewer_model = settings.get("reviewer_model", "inherit")
+        reviewer_model = _effective_reviewer_model(settings)
         final_note = (
             " This is the FINAL allowed round before escalation; if blockers remain after this round, report them clearly to the user."
             if next_round >= max_rounds
@@ -6896,7 +7096,7 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
             "Required action:\n"
             "1. Read the `adversarial-review` skill if you have not already.\n"
             "2. Ensure `adversarial-reviewer` subagent is defined (`define_subagent` with `Name: \"adversarial-reviewer\"`, `EnableWriteTools: true`) "
-            f"and invoke a FRESH instance via `invoke_subagent` (`Model: \"{reviewer_model}\"`).\n"
+            f"and invoke a FRESH instance via `invoke_subagent` (`Model: \"{reviewer_model}\"` — MUST run on Gemini 4 Neon at minimum; NEVER `flash`, `flash_lite`, or `Hydrogen`).\n"
             "3. Include `[ADVERSARIAL_REVIEW_TASK]` in the prompt, along with the plan/spec source(s) (plan artifact path, user requirements, or spec file) and changed files / diff instructions.\n"
             "4. Wait for the subagent's reply containing its ```adversarial-review-verdict``` JSON block. Fix all HIGH, MEDIUM, and plan_gaps (plus sensible Round-1 LOWs) and re-run until HIGH == 0, MEDIUM == 0, and plan_gaps == 0."
             f"{final_note}"

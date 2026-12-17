@@ -41,6 +41,7 @@ flowchart LR
 - **Calibrated two-axis adversarial audit (`skills/adversarial-review/SKILL.md`):**
   1. **Plan & Spec Adherence Matrix:** Grades every phase, deliverable, and acceptance criterion (`IMPLEMENTED`, `PARTIAL`, `MISSING`, `STUBBED / FAKE`). Any missing/incomplete/stubbed item is automatically `HIGH`.
   2. **Programming Correctness & Architecture:** Checks logic bugs, realistic edge cases, regressions, and weak tests — grounded in realistic impact and threat model with Round 2+ convergence discipline (LOW freeze & no goalpost-moving).
+- **Reviewer model-tier guard (`PreToolUse` + `Stop`):** Reviews **MUST** run on **Gemini 4 Neon at minimum** (or **Gemini 4 Carbon** / equivalent frontier reasoning model). Lighter models (`Gemini 4 Hydrogen`, `flash`, `flash_lite`, `haiku`, `mini`, `nano`) are strictly limited to simple, mechanical tasks only — never reviewing complex code. `PreToolUse` (`invoke_subagent` and `swarm`) deterministically blocks launching or switching any reviewer/auditor onto a lighter model, and `Stop` refuses to accept a `PASS` verdict from a lighter-model reviewer.
 - **Read-only reviewer & anti-tamper boundaries (`PreToolUse`):** Denies `write_file`/`edit_file` inside `adversarial-reviewer`, blocks tampering with `.state/` files, and blocks unauthorized edits to `.agy-forge.json` outside explicit setup requests.
 - **Multi-agent shared-`cwd` & worktree isolation:**
   - Concurrent agents can all start with `cwd` in the shared main checkout (`dev`/`master`) while working in their own sibling or nested worktrees (`git worktree add`).
@@ -76,7 +77,7 @@ agy plugin list
 
 Expected output includes:
 ```text
-- agy-forge (enabled, 2.1.0)
+- agy-forge (enabled, 2.2.0)
     Components: 3 skills, 1 rule, 1 hook
 ```
 
@@ -154,6 +155,9 @@ Global defaults live in `settings.json` (strict by default). To customize any re
 | `level` | `"strict"` | Top-level allowance level (`"strict"`, `"user_mandated"`, or `"free"`). |
 | `require_review` | `true` | Whether adversarial review Stop gate is active under `"strict"` (or explicitly overridden per scope). |
 | `max_rounds` | `4` | Max review rounds / gate blocks per review cycle before escalating to the user. |
+| `reviewer_model` | `"inherit"` | Recommended `invoke_subagent` `Model` for `adversarial-reviewer` (`"inherit"` on Neon/Carbon or `"pro"`). Automatically sanitized back to `"inherit"` if set to a blocked lighter model while `enforce_reviewer_model_tier: true`. |
+| `enforce_reviewer_model_tier` | `true` | Deterministically blocks lighter-model reviewers in `PreToolUse` (`invoke_subagent`, `swarm`) and rejects lighter-model verdicts in `Stop`. |
+| `reviewer_blocked_models` | `["flash", "flash_lite", "flash-lite", "hydrogen", "haiku", "mini", "nano", "lite"]` | Token-matched lighter model identifiers forbidden for code/spec/architecture/adversarial reviews (mechanical tasks remain permitted). |
 | `build` | `{mode: "free", required: false, ...}` | Top-level build policy (`mode`, `required`, `blocked_local_commands`, `blocked_local_patterns`, `allowed_local_commands`, `allowed_local_patterns`, `required_commands`, `mcp_tools`, `instructions`). |
 | `scopes` | `[]` | Array of path-glob scopes (`name`, `paths`, optional `level`, `require_review`, `workflow`, `build`). Most restrictive matched scope wins. |
 | `workflow.require_worktree` | `true` | Deny non-doc code edits on protected branches in the main checkout via `PreToolUse`. |

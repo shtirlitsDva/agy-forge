@@ -15,6 +15,19 @@ review loop. The author of code is **never** allowed to grade their own work.
 
 ---
 
+## Mandatory Model-Tier Policy (Gemini 4 Neon Minimum — NEVER Hydrogen / Lighter Models)
+
+> **HARD REQUIREMENT — NO LIGHTER MODELS FOR REVIEWS:**
+> - Every code, PR, diff, spec, architecture, security, and adversarial review **MUST** be executed by **Gemini 4 Neon at minimum** (or **Gemini 4 Carbon** / equivalent frontier reasoning tier).
+> - **NEVER** spawn a reviewer on **Gemini 4 Hydrogen**, `flash`, `flash_lite`, `haiku`, `mini`, `nano`, or any other lighter/fast model.
+> - **Lighter models are strictly limited to very mechanical tasks ONLY** (e.g., listing files, grepping logs, mechanical formatting, or trivial data extraction) — **never** reviewing complex code or auditing plan adherence.
+> - **Deterministic hook enforcement:** `PreToolUse` (`invoke_subagent` and `swarm`) blocks launching or switching any reviewer onto a lighter model, and the `Stop` gate **rejects** any `PASS` verdict from a lighter-model reviewer.
+> - **Correct tool settings:**
+>   - `invoke_subagent`: pass `Model: "inherit"` (when your session runs on Neon/Carbon/frontier) or `Model: "pro"`. **NEVER** `"flash"` or `"flash_lite"`.
+>   - `swarm`: omit `model` (when the coordinator runs on Neon/Carbon) or explicitly pin at least **`Gemini 4 Neon`** (or **`Gemini 4 Carbon`**). **NEVER** `Gemini 4 Hydrogen`.
+
+---
+
 ## Step 1: Define the `adversarial-reviewer` Subagent
 
 If `adversarial-reviewer` is not yet defined in this conversation, call
@@ -164,7 +177,7 @@ Otherwise `"verdict"` MUST be `"FAIL"`.
 Call `invoke_subagent` with:
 - `TypeName`: `"adversarial-reviewer"`
 - `Role`: `"Hostile Adversarial Reviewer (Round N)"`
-- `Model`: `"inherit"` (or the value of `reviewer_model` in `settings.json`)
+- `Model`: `"inherit"` (when your session runs on **Gemini 4 Neon** / **Gemini 4 Carbon** or an equivalent frontier model — or `"pro"`, or the non-lighter `reviewer_model` in `settings.json`). **STRICTLY FORBIDDEN:** `"flash"`, `"flash_lite"`, `Hydrogen`, or any lighter model (`PreToolUse` denies it and `Stop` rejects its verdict).
 - `Prompt`: Must begin with `[ADVERSARIAL_REVIEW_TASK]` and include:
 
 ```text

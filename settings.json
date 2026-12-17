@@ -80,6 +80,17 @@
     "adversarial-reviewer"
   ],
   "reviewer_model": "inherit",
+  "enforce_reviewer_model_tier": true,
+  "reviewer_blocked_models": [
+    "flash",
+    "flash_lite",
+    "flash-lite",
+    "hydrogen",
+    "haiku",
+    "mini",
+    "nano",
+    "lite"
+  ],
   "fail_on_plan_gaps": true,
   "block_reviewer_writes": true
 }

@@ -31,6 +31,7 @@ Effective settings are loaded by deep-merging plugin `settings.json` with option
 - `workflow.pr_auto_merge: true` (`pr_merge_strategy: "rebase"`)
 - `workflow.use_sub_issues: true`
 - `workflow.file_unrelated_issues: true` (`unrelated_issue_label: "agy-discovered"`)
+- `enforce_reviewer_model_tier: true` (**Gemini 4 Neon minimum** for all reviews; `PreToolUse` + `Stop` deterministically reject Hydrogen/`flash`/`flash_lite`/lighter-model reviewers; lighter models are for mechanical tasks only)
 
 If a repository needs custom settings (e.g., disable auto-merge, custom base branch,
 or disable GitHub enforcement), run the **`agy-forge-setup`** skill.
@@ -103,6 +104,7 @@ When ready to implement (and `workflow.require_github_issue` is true on a GitHub
      --body "Closes #<N>\n\n## Summary\n..."
    ```
 3. Run the **`adversarial-review`** skill (`skills/adversarial-review/SKILL.md`):
+   - **Model-tier requirement (Neon minimum):** Invoke the fresh `adversarial-reviewer` with `Model: "inherit"` (on Neon/Carbon/frontier) or `Model: "pro"` — **NEVER** `flash`, `flash_lite`, `Hydrogen`, or any lighter model (lighter models are strictly for mechanical tasks only; `PreToolUse` blocks lighter-model reviewers and `Stop` rejects their verdicts).
    - Point the fresh `adversarial-reviewer` subagent at:
      - **Plan Source:** Issue `#<N>` (and any parent epic/plan artifact)
      - **Diff:** `gh pr diff <P>` (or `git -C ../<repo>_issue-<N> diff <base>...HEAD`)
