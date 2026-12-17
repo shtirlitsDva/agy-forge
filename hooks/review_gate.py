@@ -6715,17 +6715,28 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
             p = _unquote_arg(args.get("Path") or args.get("path") or "")
             if p:
                 abs_p = _resolve_abs(p, cwd)
-                if not is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd) and not is_doc_file(abs_p, settings):
+                if not abs_p or _is_gate_state_path(abs_p, cwd) or (
+                    bool(artifact_dir) and _path_is_inside_dir(abs_p, _resolve_abs(artifact_dir))
+                ):
+                    return {}
+                file_repo = _git_root_for_file(abs_p, {}, timeout=4.0)
+                file_settings = settings
+                if file_repo:
+                    file_main = _resolve_main_repo_root(file_repo, timeout=2.0) or file_repo
+                    if _norm_compare(file_main) != _norm_compare(repo_hint):
+                        file_settings = load_effective_settings(base_settings, file_main, timeout=2.0)
+                        if not file_settings.get("enabled", True):
+                            return {}
+                if not is_ignored_path(abs_p, file_settings, artifact_dir, base_dir=file_repo or cwd) and not is_doc_file(abs_p, file_settings):
                     state["last_code_edit_step"] = max(int(state.get("last_code_edit_step", -1)), step_idx)
                     edits = state.setdefault("tool_edits", {})
                     edits[abs_p] = file_sha256(Path(abs_p))
-                    file_repo = _git_root_for_file(abs_p, {}, timeout=4.0)
                     if file_repo:
                         active_seal = state.get("pass_seal") if isinstance(state.get("pass_seal"), dict) else None
                         _register_tracked_worktree(
                             state,
                             file_repo,
-                            settings,
+                            file_settings,
                             artifact_dir,
                             from_add=False,
                             exclude_abs_file=abs_p,
