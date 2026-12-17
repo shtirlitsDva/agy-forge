@@ -56,16 +56,20 @@ def _planner_invoke_step(
     role: str,
     prompt: str,
     extra_tools: list[dict] | None = None,
+    model: str | None = None,
 ) -> dict:
     tcs = list(extra_tools or [])
+    invoke_args = {
+        "TypeName": json.dumps(type_name),
+        "Role": json.dumps(role),
+        "Prompt": json.dumps(prompt),
+    }
+    if model is not None:
+        invoke_args["Model"] = json.dumps(model)
     tcs.append(
         {
             "name": "invoke_subagent",
-            "args": {
-                "TypeName": json.dumps(type_name),
-                "Role": json.dumps(role),
-                "Prompt": json.dumps(prompt),
-            },
+            "args": invoke_args,
         }
     )
     return {
@@ -7180,6 +7184,312 @@ class ReviewGateTests(unittest.TestCase):
             prod_base,
         )
         self.assertEqual(out_rs, {})
+
+    def test_v22_blocked_lighter_model_detection_and_sanitization(self) -> None:
+        """Token-safe lighter-model matching blocks Hydrogen/flash/flash_lite without substring false positives."""
+        cfg = review_gate.load_settings()
+        for bad in (
+            "flash",
+            "FLASH",
+            "flash_lite",
+            "flash-lite",
+            "flashlite",
+            "Hydrogen",
+            "Gemini 4 Hydrogen",
+            "Gemini 4 Hydrogen (High)",
+            "gemini-4-hydrogen-medium",
+            "gemini-2.5-flash-lite",
+            "claude-3-5-haiku",
+            "gpt-5-mini",
+            "gpt-4.1-nano",
+        ):
+            self.assertTrue(
+                review_gate._is_blocked_lighter_model(bad, cfg),
+                f"Expected lighter model {bad!r} to be blocked",
+            )
+
+        for ok in (
+            "",
+            "inherit",
+            "default",
+            "pro",
+            "Gemini 4 Neon",
+            "Gemini 4 Neon (High)",
+            "gemini-4-neon-xhigh",
+            "Gemini 4 Carbon",
+            "Gemini 4 Carbon (High)",
+            "claude-opus-4-6",
+            "my-satellite-pro",
+            "administer-pro",
+        ):
+            self.assertFalse(
+                review_gate._is_blocked_lighter_model(ok, cfg),
+                f"Expected model {ok!r} to be allowed",
+            )
+
+        bad_cfg = dict(cfg)
+        bad_cfg["reviewer_model"] = "flash"
+        self.assertEqual(review_gate._effective_reviewer_model(bad_cfg), "inherit")
+        bad_cfg["reviewer_model"] = "Gemini 4 Hydrogen"
+        self.assertEqual(review_gate._effective_reviewer_model(bad_cfg), "inherit")
+        bad_cfg["enforce_reviewer_model_tier"] = False
+        self.assertEqual(review_gate._effective_reviewer_model(bad_cfg), "Gemini 4 Hydrogen")
+
+        hooks_cfg = json.loads((review_gate.PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"))
+        pre_matcher = hooks_cfg["adversarial-review"]["PreToolUse"][0]["matcher"]
+        self.assertIn("invoke_subagent", pre_matcher)
+        self.assertIn("swarm", pre_matcher)
+
+    def test_v22_pretool_blocks_lighter_model_reviewers_allows_mechanical(self) -> None:
+        """PreToolUse blocks lighter-model reviewers in invoke_subagent & swarm, while permitting mechanical tasks."""
+        repo = self.repo
+
+        # Even in a relaxed (`level: "free"`) repo, reviewer model-tier enforcement stays active by default.
+        (repo / ".agy-forge.json").write_text(json.dumps({"level": "free"}), encoding="utf-8")
+
+        def pre(tool_name: str, args: dict) -> dict:
+            return review_gate.handle_event(
+                self._ev("PreToolUse", toolCall={"name": tool_name, "args": args}),
+            )
+
+        # 1. adversarial-reviewer on flash / flash_lite / Hydrogen -> DENIED
+        for bad_m in ("flash", "flash_lite", "Gemini 4 Hydrogen"):
+            res = pre(
+                "invoke_subagent",
+                {
+                    "TypeName": json.dumps("adversarial-reviewer"),
+                    "Role": json.dumps("Hostile Adversarial Reviewer (Round 1)"),
+                    "Model": json.dumps(bad_m),
+                    "Prompt": json.dumps(f"{review_gate.REVIEWER_SENTINEL}\nReview app.py"),
+                },
+            )
+            self.assertEqual(res.get("decision"), "deny", f"Expected deny for {bad_m}")
+            self.assertIn("MODEL-TIER GUARD", res.get("reason", ""))
+            self.assertIn("Neon", res.get("reason", ""))
+
+        # 2. Other review/audit subagents (code-review Standards/Spec/Security, or disguised review prompt) -> DENIED
+        for role_name, prompt_txt in (
+            ("Standards Reviewer", "Check repo coding standards on the PR"),
+            ("Spec Reviewer", "Check spec adherence"),
+            ("Security Auditor", "Audit auth.py"),
+            ("Helper", "Please perform a code review of PR #42 and report bugs."),
+            ("Helper", "Review the diff in ../repo_wt for regressions."),
+        ):
+            res = pre(
+                "invoke_subagent",
+                {
+                    "TypeName": json.dumps("self"),
+                    "Role": json.dumps(role_name),
+                    "Model": json.dumps("flash"),
+                    "Prompt": json.dumps(prompt_txt),
+                },
+            )
+            self.assertEqual(res.get("decision"), "deny", f"Expected deny for role={role_name!r}")
+
+        # 3. Reviewers on inherit / pro / omitted -> ALLOWED
+        for ok_m in ("inherit", "pro", None):
+            args_ok = {
+                "TypeName": json.dumps("adversarial-reviewer"),
+                "Role": json.dumps("Hostile Adversarial Reviewer (Round 1)"),
+                "Prompt": json.dumps(f"{review_gate.REVIEWER_SENTINEL}\nReview app.py"),
+            }
+            if ok_m is not None:
+                args_ok["Model"] = json.dumps(ok_m)
+            self.assertEqual(pre("invoke_subagent", args_ok).get("decision"), "allow")
+
+        # 4. Mechanical non-review subagents on flash / flash_lite -> ALLOWED (even if prompt mentions 'code review' as a search string!)
+        for role_name, model_m, prompt_txt in (
+            ("Codebase Researcher", "flash", "Search the repo for all occurrences of 'code review' and list matching paths."),
+            ("Log Parser", "flash_lite", "Count error lines in build.log and extract timestamps."),
+            ("Boilerplate Formatter", "flash", "List all *.json files under config/."),
+        ):
+            res = pre(
+                "invoke_subagent",
+                {
+                    "TypeName": json.dumps("research"),
+                    "Role": json.dumps(role_name),
+                    "Model": json.dumps(model_m),
+                    "Prompt": json.dumps(prompt_txt),
+                },
+            )
+            self.assertEqual(res.get("decision"), "allow", f"Mechanical task should be allowed: {role_name}")
+
+        # 5. Swarm reviewer add/model on Hydrogen / flash -> DENIED; Neon/Carbon/omitted & mechanical swarm workers -> ALLOWED
+        self.assertEqual(
+            pre(
+                "swarm",
+                {
+                    "action": json.dumps("add"),
+                    "name": json.dumps("reviewer-1"),
+                    "model": json.dumps("Gemini 4 Hydrogen"),
+                    "brief": json.dumps("Check the PR changes."),
+                },
+            ).get("decision"),
+            "deny",
+        )
+        self.assertEqual(
+            pre(
+                "swarm",
+                {
+                    "action": json.dumps("add"),
+                    "name": json.dumps("worker-2"),
+                    "model": json.dumps("Gemini 4 Hydrogen (High)"),
+                    "brief": json.dumps("Run an adversarial review on this branch."),
+                },
+            ).get("decision"),
+            "deny",
+        )
+        self.assertEqual(
+            pre(
+                "swarm",
+                {
+                    "action": json.dumps("model"),
+                    "name": json.dumps("code-reviewer"),
+                    "model": json.dumps("Hydrogen"),
+                },
+            ).get("decision"),
+            "deny",
+        )
+        self.assertEqual(
+            pre(
+                "swarm",
+                {
+                    "action": json.dumps("add"),
+                    "name": json.dumps("reviewer-1"),
+                    "model": json.dumps("Gemini 4 Neon (High)"),
+                    "brief": json.dumps("Run a code review of PR #5."),
+                },
+            ).get("decision"),
+            "allow",
+        )
+        self.assertEqual(
+            pre(
+                "swarm",
+                {
+                    "action": json.dumps("add"),
+                    "name": json.dumps("reviewer-2"),
+                    "model": json.dumps("Gemini 4 Carbon (High)"),
+                    "brief": json.dumps("Run a code review of PR #5."),
+                },
+            ).get("decision"),
+            "allow",
+        )
+        self.assertEqual(
+            pre(
+                "swarm",
+                {
+                    "action": json.dumps("add"),
+                    "name": json.dumps("formatter"),
+                    "model": json.dumps("Gemini 4 Hydrogen"),
+                    "brief": json.dumps("Format all JSON files in data/ with 2-space indentation."),
+                },
+            ).get("decision"),
+            "allow",
+        )
+        self.assertEqual(
+            pre("swarm", {"action": json.dumps("status")}).get("decision"),
+            "allow",
+        )
+
+        # 6. Explicit per-repo opt-out (`enforce_reviewer_model_tier: false`) allows it cleanly.
+        (repo / ".agy-forge.json").write_text(
+            json.dumps({"level": "free", "enforce_reviewer_model_tier": False}),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            pre(
+                "invoke_subagent",
+                {
+                    "TypeName": json.dumps("adversarial-reviewer"),
+                    "Role": json.dumps("Hostile Adversarial Reviewer (Round 1)"),
+                    "Model": json.dumps("flash"),
+                    "Prompt": json.dumps(f"{review_gate.REVIEWER_SENTINEL}\nReview app.py"),
+                },
+            ).get("decision"),
+            "allow",
+        )
+
+    def test_v22_stop_gate_rejects_lighter_model_verdict_and_accepts_neon_inherit(self) -> None:
+        """Defense-in-depth: Stop gate rejects PASS from a flash/Hydrogen reviewer and accepts a fresh inherit/pro PASS."""
+        repo = self.repo
+        src = repo / "engine.py"
+        src.write_text("def run(): return 1\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "add engine")
+
+        # Even if a misconfigured repo sets reviewer_model="flash", Stop sanitizes it to "inherit" and rejects flash verdicts.
+        cfg = review_gate._merge_typed_settings(
+            review_gate.DEFAULT_SETTINGS,
+            {
+                "reviewer_model": "flash",
+                "workflow": {
+                    "require_worktree": False,
+                    "require_github_issue": False,
+                    "require_github_pr": False,
+                    "file_unrelated_issues": False,
+                },
+            },
+        )
+        self.cid = "conv-v22-stop-lighter"
+        self._start_turn("Update engine.py")
+        src.write_text("def run(): return 2\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev("PostToolUse", stepIdx=2, toolCall={"name": "write_file", "args": {"Path": json.dumps(str(src))}}),
+            cfg,
+        )
+
+        # Reviewer spawned on forbidden lighter model ("flash") emits PASS -> MUST BE REJECTED!
+        steps_bad = [
+            _main_user_step(0, "Update engine.py"),
+            _planner_edit_step(1, "write_file", str(src)),
+            _generic_step(2, "ok"),
+            _planner_invoke_step(
+                3,
+                "adversarial-reviewer",
+                "Hostile Adversarial Reviewer (Round 1)",
+                f"{review_gate.REVIEWER_SENTINEL}\nReview engine.py",
+                model="flash",
+            ),
+            _subagent_created_step(4, "rev-flash-1"),
+            _subagent_reply_step(
+                5,
+                "rev-flash-1",
+                {"verdict": "PASS", "round": 1, "plan_gaps": 0, "counts": {"high": 0, "medium": 0, "low": 0}},
+            ),
+        ]
+        _write_jsonl(self.transcript, steps_bad)
+        review_gate.handle_event(self._ev("PreInvocation", invocationNum=0), cfg)
+        out_block = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Update engine.py", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            cfg,
+        )
+        self.assertEqual(out_block.get("decision"), "continue")
+        self.assertIn("forbidden lighter model `flash`", out_block.get("reason", ""))
+        self.assertIn('Model: "inherit"', out_block.get("reason", ""))
+
+        # Fresh reviewer spawned on inherit (Neon+) emits PASS -> ALLOWED!
+        steps_good = steps_bad + [
+            _planner_invoke_step(
+                6,
+                "adversarial-reviewer",
+                "Hostile Adversarial Reviewer (Round 2)",
+                f"{review_gate.REVIEWER_SENTINEL}\nReview engine.py",
+                model="inherit",
+            ),
+            _subagent_created_step(7, "rev-neon-2"),
+            _subagent_reply_step(
+                8,
+                "rev-neon-2",
+                {"verdict": "PASS", "round": 2, "plan_gaps": 0, "counts": {"high": 0, "medium": 0, "low": 0}},
+            ),
+        ]
+        _write_jsonl(self.transcript, steps_good)
+        review_gate.handle_event(self._ev("PreInvocation", invocationNum=0), cfg)
+        out_pass = review_gate.handle_event(
+            self._ev("Stop", lastUserInput="Update engine.py", terminationReason="NO_TOOL_CALL", fullyIdle=True),
+            cfg,
+        )
+        self.assertEqual(out_pass, {})
 
 
 if __name__ == "__main__":

@@ -53,7 +53,7 @@ Do **not** ask 10 separate questions. Based on Step 1's findings, present a sing
    ```
 3. If the user chose local-only tracking, append `.agy-forge.json` to `.git/info/exclude` (avoiding dirtying `.gitignore`).
 
-### Full `.agy-forge.json` Schema Reference (v2.1)
+### Full `.agy-forge.json` Schema Reference (v2.2)
 
 ```json
 {
@@ -62,6 +62,8 @@ Do **not** ask 10 separate questions. Based on Step 1's findings, present a sing
   "require_review": true,
   "max_rounds": 4,
   "reviewer_model": "inherit",
+  "enforce_reviewer_model_tier": true,
+  "reviewer_blocked_models": ["flash", "flash_lite", "flash-lite", "hydrogen", "haiku", "mini", "nano", "lite"],
   "fail_on_plan_gaps": true,
   "workflow": {
     "require_worktree": true,

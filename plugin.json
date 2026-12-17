@@ -1,7 +1,7 @@
 {
   "name": "agy-forge",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "author": "shtirlitsDva",
   "repository": "https://github.com/shtirlitsDva/agy-forge",
-  "description": "Human-cognitive-load-protecting engineering workflow, allowance levels (strict/user_mandated/free), polyglot build gates, and deterministic adversarial review plugin for Google Antigravity."
+  "description": "Human-cognitive-load-protecting engineering workflow, allowance levels (strict/user_mandated/free), polyglot build gates, Neon-minimum reviewer model-tier enforcement, and deterministic adversarial review plugin for Google Antigravity."
 }
