@@ -551,7 +551,14 @@ def _infer_active_repo_root(
         if res_c:
             return res_c
     repo_cache: dict[str, str] = {}
-    edit_candidates = list((state.get("tool_edits") or {}).keys()) + list((scan or {}).get("edit_paths") or [])
+    edit_candidates = (
+        list((state.get("tool_edits") or {}).keys())
+        + list((scan or {}).get("edit_paths") or [])
+        + list((scan or {}).get("all_edit_paths") or [])
+    )
+    for ev_wt in (scan or {}).get("worktree_add_events") or []:
+        if isinstance(ev_wt, (list, tuple)) and len(ev_wt) >= 3 and ev_wt[2]:
+            edit_candidates.append(str(ev_wt[2]))
     for p in edit_candidates:
         abs_p = _resolve_abs(str(p), cwd)
         if not abs_p:
@@ -5682,6 +5689,7 @@ def scan_transcript_reviews(
     result: dict[str, Any] = {
         "last_code_edit_step": -1,
         "edit_paths": [],
+        "all_edit_paths": [],
         "edit_events": [],  # list of (planner_step, abs_path)
         "worktree_add_events": [],  # list of (planner_step, result_step, resolved_wt_path, branch_hint, has_trailing_cmd, is_dynamic)
         "gh_events": [],  # list of verified DONE `gh` CLI invocations & extracted GitHub URLs
@@ -5705,6 +5713,7 @@ def scan_transcript_reviews(
     pending_tools: list[tuple[int, str, Any]] = []
     reviewer_spawns: dict[str, dict[str, int]] = {}
     edit_paths: list[str] = []
+    all_edit_paths: list[str] = []
     edit_events: list[tuple[int, str]] = []
     worktree_add_events: list[tuple[int, int, str, str, bool, bool]] = []
     gh_events: list[dict[str, Any]] = []
@@ -5737,8 +5746,18 @@ def scan_transcript_reviews(
                         if step_idx >= turn_start_step and name in ("write_file", "edit_file"):
                             p = _unquote_arg(args.get("Path") or args.get("path") or "")
                             abs_p = _resolve_abs(p, cwd) if p else ""
-                            if abs_p and not is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd) and not is_doc_file(abs_p, settings):
-                                pending_tools.append((step_idx, name, abs_p))
+                            is_internal = (
+                                not abs_p
+                                or _is_gate_state_path(abs_p, cwd)
+                                or (bool(artifact_dir) and _path_is_inside_dir(abs_p, _resolve_abs(artifact_dir)))
+                            )
+                            is_code = (
+                                bool(abs_p)
+                                and not is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd)
+                                and not is_doc_file(abs_p, settings)
+                            )
+                            if abs_p and not is_internal:
+                                pending_tools.append((step_idx, name, (abs_p, is_code)))
                             else:
                                 pending_tools.append((step_idx, name, None))
                         elif step_idx >= turn_start_step and name == "run_command":
@@ -5793,12 +5812,15 @@ def scan_transcript_reviews(
                             and t_payload
                             and status == "DONE"
                         ):
-                            result["last_code_edit_step"] = max(
-                                result["last_code_edit_step"], t_planner_step
-                            )
-                            result["has_code_edit_tool"] = True
-                            edit_paths.append(t_payload)
-                            edit_events.append((t_planner_step, t_payload))
+                            ep_abs, ep_is_code = t_payload
+                            all_edit_paths.append(ep_abs)
+                            if ep_is_code:
+                                result["last_code_edit_step"] = max(
+                                    result["last_code_edit_step"], t_planner_step
+                                )
+                                result["has_code_edit_tool"] = True
+                                edit_paths.append(ep_abs)
+                                edit_events.append((t_planner_step, ep_abs))
                         elif t_name == "run_command" and t_payload:
                             for spec in (t_payload.get("wt_specs") or []):
                                 worktree_add_events.append(
@@ -5930,6 +5952,7 @@ def scan_transcript_reviews(
         pass
 
     result["edit_paths"] = edit_paths
+    result["all_edit_paths"] = all_edit_paths
     result["edit_events"] = edit_events
     result["worktree_add_events"] = worktree_add_events
     result["gh_events"] = gh_events
@@ -6900,15 +6923,29 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 dirty_state = True
             if dirty_state:
                 save_state(st_path, state)
-        elif tool_name == "invoke_subagent" and _is_reviewer_invocation(args, settings):
-            turn_start = int(state.get("turn_start_step", 0))
-            scan = scan_transcript_reviews(transcript_path, turn_start, settings, artifact_dir, cwd=cwd)
-            changes = compute_active_code_changes(
-                cwd, state, scan, settings, artifact_dir, git_timeout=4.0
-            )
-            spawn_fps = state.setdefault("spawn_fingerprints", {})
-            spawn_fps[str(step_idx)] = changes["fingerprint"]
-            save_state(st_path, state)
+        elif tool_name == "invoke_subagent":
+            prompt_arg = _unquote_arg(args.get("Prompt") or args.get("prompt") or "")
+            if REVIEWER_SENTINEL in prompt_arg or _is_reviewer_invocation(args, settings):
+                turn_start = int(state.get("turn_start_step", 0))
+                scan, settings, _inferred_repo, skip_turn = _scan_and_reload_repo_settings(
+                    transcript_path,
+                    turn_start,
+                    base_settings,
+                    settings,
+                    state,
+                    repo_hint,
+                    cwd,
+                    artifact_dir,
+                    timeout=2.0,
+                )
+                if skip_turn or not _is_reviewer_invocation(args, settings):
+                    return {}
+                changes = compute_active_code_changes(
+                    cwd, state, scan, settings, artifact_dir, git_timeout=4.0
+                )
+                spawn_fps = state.setdefault("spawn_fingerprints", {})
+                spawn_fps[str(step_idx)] = changes["fingerprint"]
+                save_state(st_path, state)
         return {}
 
     if event == "Stop":
