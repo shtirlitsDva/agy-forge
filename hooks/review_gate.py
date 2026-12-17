@@ -5403,7 +5403,7 @@ def find_latest_user_turn(transcript_path: str) -> tuple[int, str]:
 
 
 _REVIEWER_LABEL_RE = re.compile(
-    r"(?:^|[^a-z0-9])(review(?:er|ing|s)?|auditor?s?|adversarial|hostile)(?:[^a-z0-9]|$)",
+    r"(?:^|[^a-z0-9])(review(?:ers?|ing|s)?|audit(?:ors?|ing|s)?|adversarial|hostile)(?:[^a-z0-9]|$)",
     re.IGNORECASE,
 )
 _REVIEW_TASK_PROMPT_RE = re.compile(
@@ -5443,10 +5443,12 @@ def _is_blocked_lighter_model(model_str: str, settings: dict[str, Any]) -> bool:
                 return True
         else:
             pat_hyphen = "-".join(pat_tokens)
+            pat_compact = "".join(pat_tokens)
             if (
                 hyphen_norm == pat_hyphen
                 or f"-{pat_hyphen}-" in f"-{hyphen_norm}-"
-                or compact_norm == "".join(pat_tokens)
+                or compact_norm == pat_compact
+                or pat_compact in tokens
             ):
                 return True
     return False
