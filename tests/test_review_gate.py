@@ -8088,7 +8088,8 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.assertEqual(ch_pre["code_files"], [])
 
-        # (3) `compute_active_code_changes` (post-PASS seal): post-PASS edits to ignored files in sibling worktree MUST NOT re-arm seal!
+        # (3) `compute_active_code_changes` (post-PASS seal): directly invoke with post-PASS `tool_edits` AND
+        #     `scan["edit_events"]` targeting sibling-worktree ignored paths — both while `sib_wt` exists AND after removal!
         self.cid = "conv-issue11-postpass"
         _write_jsonl(self.transcript, [_main_user_step(0, "Edit real code then ignored file in sibling worktree")])
         review_gate.handle_event(
@@ -8129,9 +8130,25 @@ class ReviewGateTests(unittest.TestCase):
             self._ev("PreInvocation", cwd=str(main_repo), invocationNum=0, lastUserInput="Edit sibling worktree"),
             eff_cfg,
         )
-        # Now edit ignored `generated/out.py` and `node_modules/pkg.js` AFTER PASS!
+        st_sealed = review_gate.load_state(review_gate.state_file_path(self.cid))
+        self.assertIsNotNone(st_sealed.get("pass_seal"))
         gen_py.write_text("X = 2\n", encoding="utf-8")
         nm_js.write_text("module.exports = 2;\n", encoding="utf-8")
+
+        # (3a) Direct `compute_active_code_changes` while `sib_wt` exists: post-PASS ignored paths in BOTH
+        #      `tool_edits` and `edit_events` MUST be filtered out (`code_files == []`).
+        st_sealed_probe = json.loads(json.dumps(st_sealed))
+        st_sealed_probe["tool_edits"] = {str(gen_py): "h_gen"}
+        scan_probe = review_gate.scan_transcript_reviews(
+            str(self.transcript), 0, eff_cfg, str(self.artifact), cwd=str(main_repo)
+        )
+        scan_probe["edit_events"] = list(scan_probe["edit_events"]) + [(6, str(nm_js))]
+        ch_post_exist = review_gate.compute_active_code_changes(
+            str(main_repo), st_sealed_probe, scan_probe, eff_cfg, str(self.artifact)
+        )
+        self.assertEqual(ch_post_exist["code_files"], [])
+
+        # End-to-end Stop with post-PASS ignored edits also stays clean (`{}`).
         steps_post_ign = steps_pass + [
             _planner_edit_step(6, str(gen_py), "write_file"),
             _generic_step(7, "ok"),
@@ -8150,6 +8167,60 @@ class ReviewGateTests(unittest.TestCase):
             eff_cfg,
         )
         self.assertEqual(out_stop, {})
+
+        # (4) Deleted-worktree root-lookup branches across ALL THREE functions:
+        #     remove `sib_wt` cleanly on disk, then verify ignored paths under `sib_wt` still resolve to `sib_wt` as `base_dir`!
+        _git(sib_wt, "add", "app.py")
+        _git(sib_wt, "commit", "-m", "reviewed app change")
+        _git(main_repo, "worktree", "remove", "--force", str(sib_wt))
+        self.assertFalse(sib_wt.exists())
+
+        # (4a) `compute_active_code_changes` (`known_wt_roots` after removal):
+        st_sealed_del = json.loads(json.dumps(st_sealed))
+        st_sealed_del["tool_edits"] = {str(gen_py): "h_gen"}
+        scan_del_active = review_gate.scan_transcript_reviews(
+            str(self.transcript), 0, eff_cfg, str(self.artifact), cwd=str(main_repo)
+        )
+        scan_del_active["edit_events"] = list(scan_del_active["edit_events"]) + [(6, str(nm_js))]
+        ch_post_del = review_gate.compute_active_code_changes(
+            str(main_repo), st_sealed_del, scan_del_active, eff_cfg, str(self.artifact)
+        )
+        self.assertEqual(ch_post_del["code_files"], [])
+
+        # (4b) `compute_code_changes` (`matched_tracked_wt_root` after removal):
+        st_tracked_del = review_gate._init_turn_state("conv-i11-del-pre", str(main_repo), 0, eff_cfg, str(self.artifact))
+        st_tracked_del["tracked_worktrees"] = {
+            review_gate._resolve_abs(str(sib_wt)): {"repo_root": review_gate._resolve_abs(str(sib_wt)), "head": "", "branch": ""}
+        }
+        st_tracked_del["tool_edits"] = {str(gen_py): "h_gen", str(nm_js): "h_nm"}
+        ch_del_pre = review_gate.compute_code_changes(
+            str(main_repo), st_tracked_del, eff_cfg, str(self.artifact), extra_edit_paths=[str(gen_py), str(nm_js)]
+        )
+        self.assertEqual(ch_del_pre["code_files"], [])
+
+        # (4c) `scan_transcript_reviews` (`known_wt_dirs` after removal):
+        add_cmd_del = f'git -C "{main_repo}" worktree add -b feat/issue11-wt "{sib_wt}" HEAD'
+        steps_del_scan = [
+            _main_user_step(0, "Create then remove worktree with ignored edits"),
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(add_cmd_del)}}],
+            },
+            _generic_step(2, "Command exited with code 0.\nPreparing worktree"),
+            _planner_edit_step(3, str(gen_py), "write_file"),
+            _generic_step(4, "ok"),
+            _planner_edit_step(5, str(nm_js), "write_file"),
+            _generic_step(6, "ok"),
+        ]
+        _write_jsonl(self.transcript, steps_del_scan)
+        scan_del = review_gate.scan_transcript_reviews(
+            str(self.transcript), 0, eff_cfg, str(self.artifact), cwd=str(main_repo)
+        )
+        self.assertEqual(scan_del["last_code_edit_step"], -1)
+        self.assertEqual(scan_del["edit_paths"], [])
 
     def test_v22_issue12_posttool_run_command_uses_per_repo_settings_for_nongit_cwd(self) -> None:
         """Issue #12: PostToolUse(run_command) loads per-repo settings for worktree registration & refresh under non-git cwd."""
@@ -8175,9 +8246,11 @@ class ReviewGateTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # (1) Creating a worktree via `run_command` from non-git parent and writing only a `.customdoc` & `generated/`
-        #     file inside it via shell commands MUST NOT latch them into `pending_worktree_code`.
-        self.cid = "conv-issue12-run-cmd-per-repo"
+        # (1) COLD non-git `PostToolUse(run_command)` (no prior `tracked_worktrees` / no prior `repo_hint`) with a
+        #     compound command that creates the worktree AND writes `.customdoc` & `generated/auto.py` on disk:
+        #     `spec_settings` & `refresh_settings` MUST load `child_repo/.agy-forge.json` on this very first call
+        #     so neither file latches into `pending_worktree_code`!
+        self.cid = "conv-issue12-cold-customdoc"
         _write_jsonl(self.transcript, [_main_user_step(0, "Create worktree and edit customdoc")])
         review_gate.handle_event(
             self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Create worktree"),
@@ -8185,53 +8258,61 @@ class ReviewGateTests(unittest.TestCase):
         )
         wt_dir = nongit_parent / "child_repo_wt12"
         _git(child_repo, "worktree", "add", "-b", "feat/i12", str(wt_dir), "HEAD")
-        add_cmd = f'git -C "{child_repo}" worktree add -b feat/i12 "{wt_dir}" HEAD'
+        (wt_dir / "notes.customdoc").write_text("notes\n", encoding="utf-8")
+        (wt_dir / "generated").mkdir()
+        (wt_dir / "generated" / "auto.py").write_text("A = 1\n", encoding="utf-8")
+        compound_cmd1 = (
+            f'git -C "{child_repo}" worktree add -b feat/i12 "{wt_dir}" HEAD '
+            f'&& echo hi > "{wt_dir / "notes.customdoc"}"'
+        )
         review_gate.handle_event(
             self._ev(
                 "PostToolUse",
                 cwd=str(nongit_parent),
                 stepIdx=2,
-                toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(add_cmd)}},
-            ),
-            self.settings,
-        )
-        (wt_dir / "notes.customdoc").write_text("notes\n", encoding="utf-8")
-        (wt_dir / "generated").mkdir()
-        (wt_dir / "generated" / "auto.py").write_text("A = 1\n", encoding="utf-8")
-        review_gate.handle_event(
-            self._ev(
-                "PostToolUse",
-                cwd=str(nongit_parent),
-                stepIdx=4,
-                toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(f'echo hi > "{wt_dir / "notes.customdoc"}"')}},
+                toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(compound_cmd1)}},
             ),
             self.settings,
         )
         st1 = review_gate.load_state(review_gate.state_file_path(self.cid))
         self.assertIn(review_gate._resolve_abs(str(wt_dir)), st1.get("tracked_worktrees") or {})
         wt_pending = review_gate._get_pending_wt(st1.get("pending_worktree_code") or {}, str(wt_dir))
-        self.assertEqual(wt_pending, {}, "Per-repo customdoc and generated/ files should not latch into pending_worktree_code")
+        self.assertEqual(wt_pending, {}, "Cold non-git run_command must classify customdoc & generated/ using per-repo settings")
 
-        # (2) Narrowed `doc_extensions: [".md"]` makes `.txt` gated code -> shell edit to `.txt` MUST latch!
+        # (2) COLD non-git `PostToolUse(run_command)` with narrowed `doc_extensions: [".md"]` (making `.txt` gated code):
+        #     fresh conversation with zero prior `tracked_worktrees` — compound command creates `wt_dir_txt` with
+        #     dirty `spec.txt` already on disk, and MUST latch `spec.txt` on that very first call!
         (child_repo / ".agy-forge.json").write_text(
             json.dumps({"doc_extensions": [".md"]}),
             encoding="utf-8",
         )
-        (wt_dir / "spec.txt").write_text("requirement\n", encoding="utf-8")
+        self.cid = "conv-issue12-cold-narrowed-txt"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Create worktree and edit spec.txt")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Create worktree"),
+            self.settings,
+        )
+        wt_dir_txt = nongit_parent / "child_repo_wt12_txt"
+        _git(child_repo, "worktree", "add", "-b", "feat/i12-txt", str(wt_dir_txt), "HEAD")
+        (wt_dir_txt / "spec.txt").write_text("requirement\n", encoding="utf-8")
+        compound_cmd2 = (
+            f'git -C "{child_repo}" worktree add -b feat/i12-txt "{wt_dir_txt}" HEAD '
+            f'&& echo req > "{wt_dir_txt / "spec.txt"}"'
+        )
         review_gate.handle_event(
             self._ev(
                 "PostToolUse",
                 cwd=str(nongit_parent),
-                stepIdx=6,
-                toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(f'echo req > "{wt_dir / "spec.txt"}"')}},
+                stepIdx=2,
+                toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(compound_cmd2)}},
             ),
             self.settings,
         )
         st2 = review_gate.load_state(review_gate.state_file_path(self.cid))
-        wt_pending2 = review_gate._get_pending_wt(st2.get("pending_worktree_code") or {}, str(wt_dir))
+        wt_pending2 = review_gate._get_pending_wt(st2.get("pending_worktree_code") or {}, str(wt_dir_txt))
         self.assertTrue(
             any(k.endswith("/spec.txt") for k in wt_pending2.keys()),
-            f"Expected spec.txt latched under narrowed doc_extensions, got {wt_pending2}",
+            f"Expected spec.txt latched on cold non-git run_command under narrowed doc_extensions, got {wt_pending2}",
         )
 
         # (3) Per-repo `enabled: false` skips registering the worktree cleanly.
