@@ -8520,6 +8520,108 @@ class ReviewGateTests(unittest.TestCase):
         src_text = (review_gate.PLUGIN_ROOT / "hooks" / "review_gate.py").read_text(encoding="utf-8")
         self.assertNotIn("all_static_registered", src_text)
 
+    def test_v22_issue19_resolve_wt_main_root_superseded_and_cross_repo(self) -> None:
+        """Issue #19: _resolve_wt_main_root prefers common_dir across superseded tracked/sealed and cross-repo worktrees."""
+        nongit_parent = self.root / "nongit_p19"
+        nongit_parent.mkdir()
+        repo_b = nongit_parent / "repo_b"
+        repo_b.mkdir()
+        _git(repo_b, "init")
+        _git(repo_b, "config", "user.email", "t@t.com")
+        _git(repo_b, "config", "user.name", "t")
+        (repo_b / "base.py").write_text("B = 1\n", encoding="utf-8")
+        _git(repo_b, "add", ".")
+        _git(repo_b, "commit", "-m", "init b")
+
+        # (1) Superseded un-retired tracked worktree under non-git cwd latches exact filename (`superseded_pre.py`).
+        wt_same = nongit_parent / "wt_reuse19"
+        _git(repo_b, "worktree", "add", "-b", "feat/i19-old", str(wt_same), "HEAD")
+        old_snap = review_gate._snapshot_new_worktree_baseline(str(wt_same), self.settings, str(self.artifact))
+        (wt_same / "superseded_pre.py").write_text("S = 1\n", encoding="utf-8")
+        _git(wt_same, "add", "superseded_pre.py")
+        _git(wt_same, "commit", "-m", "unreviewed pre commit")
+        _git(repo_b, "worktree", "remove", "--force", str(wt_same))
+        # Re-add fresh clean worktree at the exact same path without retiring the old one!
+        _git(repo_b, "worktree", "add", "-b", "feat/i19-new", str(wt_same), "HEAD")
+
+        wt_same_abs = review_gate._resolve_abs(str(wt_same))
+        wt_same_cmp = review_gate._norm_compare(wt_same_abs)
+        st19_pre = review_gate._init_turn_state("conv-i19-pre", str(nongit_parent), 0, self.settings, str(self.artifact))
+        st19_pre["tracked_worktrees"] = {wt_same_abs: old_snap}
+        review_gate._register_tracked_worktree(
+            st19_pre,
+            str(wt_same),
+            self.settings,
+            str(self.artifact),
+            from_add=True,
+            branch_hint="feat/i19-new",
+            event_step=5,
+            live_add=True,
+        )
+        sup_pre = (st19_pre.get("superseded_worktree_code") or {}).get(wt_same_cmp) or {}
+        self.assertTrue(
+            any(k.endswith("/superseded_pre.py") for k in sup_pre.keys()),
+            f"Expected exact superseded_pre.py latched under non-git cwd, got {sup_pre}",
+        )
+
+        # (2) Superseded un-retired sealed worktree under non-git cwd latches exact filename (`superseded_post.py`).
+        wt_seal_reuse = nongit_parent / "wt_seal_reuse19"
+        _git(repo_b, "worktree", "add", "-b", "feat/i19-seal-old", str(wt_seal_reuse), "HEAD")
+        old_seal_snap = review_gate._snapshot_new_worktree_baseline(str(wt_seal_reuse), self.settings, str(self.artifact))
+        (wt_seal_reuse / "superseded_post.py").write_text("P = 1\n", encoding="utf-8")
+        _git(wt_seal_reuse, "add", "superseded_post.py")
+        _git(wt_seal_reuse, "commit", "-m", "sneaky post-pass commit")
+        _git(repo_b, "worktree", "remove", "--force", str(wt_seal_reuse))
+        _git(repo_b, "worktree", "add", "-b", "feat/i19-seal-new", str(wt_seal_reuse), "HEAD")
+
+        wt_seal_abs = review_gate._resolve_abs(str(wt_seal_reuse))
+        wt_seal_cmp = review_gate._norm_compare(wt_seal_abs)
+        active_seal19 = {
+            "reply_step": 3,
+            "spawn_step": 1,
+            "sender": "rev-19",
+            "main_repo": {"repo_root": ""},
+            "worktree_seals": {wt_seal_abs: old_seal_snap},
+            "reviewed_rel_hashes_by_repo": {},
+            "non_git_hashes": {},
+        }
+        st19_seal = review_gate._init_turn_state("conv-i19-seal", str(nongit_parent), 0, self.settings, str(self.artifact))
+        review_gate._register_tracked_worktree(
+            st19_seal,
+            str(wt_seal_reuse),
+            self.settings,
+            str(self.artifact),
+            from_add=True,
+            branch_hint="feat/i19-seal-new",
+            active_seal=active_seal19,
+            event_step=6,
+            live_add=True,
+        )
+        sup_seal = (st19_seal.get("superseded_worktree_code") or {}).get(wt_seal_cmp) or {}
+        self.assertTrue(
+            any(k.endswith("/superseded_post.py") for k in sup_seal.keys()),
+            f"Expected exact superseded_post.py latched under non-git cwd, got {sup_seal}",
+        )
+
+        # (3) Cross-repo deleted worktree: cwd is `self.repo` (repo_A), deleted worktree belongs to `repo_b` ->
+        #     `_resolve_wt_main_root` prefers `repo_b` (from `common_dir`) over `self.repo` and catches `cross_b.py`!
+        wt_cross = nongit_parent / "wt_cross19"
+        _git(repo_b, "worktree", "add", "-b", "feat/i19-cross", str(wt_cross), "HEAD")
+        cross_snap = review_gate._snapshot_new_worktree_baseline(str(wt_cross), self.settings, str(self.artifact))
+        (wt_cross / "cross_b.py").write_text("C = 1\n", encoding="utf-8")
+        _git(wt_cross, "add", "cross_b.py")
+        _git(wt_cross, "commit", "-m", "cross repo commit")
+        _git(repo_b, "worktree", "remove", "--force", str(wt_cross))
+
+        wt_cross_abs = review_gate._resolve_abs(str(wt_cross))
+        st19_cross = review_gate._init_turn_state("conv-i19-cross", str(self.repo), 0, self.settings, str(self.artifact))
+        st19_cross["tracked_worktrees"] = {wt_cross_abs: cross_snap}
+        ch_cross = review_gate.compute_code_changes(str(self.repo), st19_cross, self.settings, str(self.artifact))
+        self.assertTrue(
+            any(k.endswith("/cross_b.py") for k in ch_cross["code_files"]),
+            f"Expected cross-repo deleted worktree file cross_b.py via common_dir preference, got {ch_cross['code_files']}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

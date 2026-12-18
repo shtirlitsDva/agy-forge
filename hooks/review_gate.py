@@ -513,6 +513,20 @@ def _main_repo_from_common_dir(common_dir: str, timeout: float = 2.0) -> str:
     return ""
 
 
+def _resolve_wt_main_root(
+    wt_entry: dict[str, Any] | None,
+    fallback_main_root: str,
+    timeout: float = 4.0,
+) -> str:
+    """Resolve a worktree's owning main repo root from its common_dir, falling back to fallback_main_root."""
+    common_dir = str((wt_entry or {}).get("common_dir") or "")
+    if common_dir:
+        resolved = _main_repo_from_common_dir(common_dir, timeout=timeout)
+        if resolved:
+            return resolved
+    return fallback_main_root
+
+
 def _infer_active_repo_root(
     state: dict[str, Any],
     scan: dict[str, Any] | None,
@@ -4408,9 +4422,10 @@ def _register_tracked_worktree(
             old_changes = dict(_get_pending_wt(pending_wt, existing_tracked_key))
             old_brc_raw = old_snap.get("branch_reflog_count", -1)
             old_brc = old_brc_raw if isinstance(old_brc_raw, int) and not isinstance(old_brc_raw, bool) else -1
+            old_main_root = _resolve_wt_main_root(old_snap, main_root, timeout=timeout)
             old_changes.update(
                 _diff_branch_in_main_repo(
-                    main_root,
+                    old_main_root,
                     str(old_snap.get("head") or ""),
                     str(old_snap.get("branch") or ""),
                     settings,
@@ -4446,9 +4461,10 @@ def _register_tracked_worktree(
                 brc_raw = (sealed_v or {}).get("branch_reflog_count", -1)
                 brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
                 old_branch_changes = dict(_get_pending_wt(state.get("pending_sealed_worktree_code") or {}, wt_prefix))
+                sealed_main_root = _resolve_wt_main_root(sealed_v, main_root, timeout=timeout)
                 old_branch_changes.update(
                     _diff_sealed_branch_in_main_repo(
-                        main_root,
+                        sealed_main_root,
                         str((sealed_v or {}).get("head") or ""),
                         str((sealed_v or {}).get("branch") or ""),
                         wt_reviewed,
@@ -4718,9 +4734,7 @@ def _refresh_pending_worktree_code(
             # 2. Check if its branch still exists in main_repo with new commits.
             brc_raw = (wt_snap or {}).get("branch_reflog_count", -1)
             brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
-            wt_main_root = main_root or _main_repo_from_common_dir(
-                str((wt_snap or {}).get("common_dir") or ""), timeout=timeout
-            )
+            wt_main_root = _resolve_wt_main_root(wt_snap, main_root, timeout=timeout)
             branch_changes = _diff_branch_in_main_repo(
                 wt_main_root,
                 str((wt_snap or {}).get("head") or ""),
@@ -4950,9 +4964,7 @@ def _refresh_pending_sealed_worktree_code(
             # 2. Check if its branch still exists in main_repo with unreviewed post-PASS commits.
             brc_raw = (wt_seal or {}).get("branch_reflog_count", -1)
             brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
-            wt_main_root = main_root or _main_repo_from_common_dir(
-                str((wt_seal or {}).get("common_dir") or ""), timeout=timeout
-            )
+            wt_main_root = _resolve_wt_main_root(wt_seal, main_root, timeout=timeout)
             branch_changes = _diff_sealed_branch_in_main_repo(
                 wt_main_root,
                 str((wt_seal or {}).get("head") or ""),
@@ -5073,9 +5085,7 @@ def compute_active_code_changes(
             else:
                 brc_raw = (wt_seal or {}).get("branch_reflog_count", -1)
                 brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
-                wt_main_root = main_root or _main_repo_from_common_dir(
-                    str((wt_seal or {}).get("common_dir") or ""), timeout=git_timeout
-                )
+                wt_main_root = _resolve_wt_main_root(wt_seal, main_root, timeout=git_timeout)
                 post_code.update(
                     _diff_sealed_branch_in_main_repo(
                         wt_main_root,
@@ -5120,9 +5130,7 @@ def compute_active_code_changes(
             else:
                 brc_raw = (wt_snap or {}).get("branch_reflog_count", -1)
                 brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
-                wt_main_root = main_root or _main_repo_from_common_dir(
-                    str((wt_snap or {}).get("common_dir") or ""), timeout=git_timeout
-                )
+                wt_main_root = _resolve_wt_main_root(wt_snap, main_root, timeout=git_timeout)
                 post_code.update(
                     _diff_branch_in_main_repo(
                         wt_main_root,
@@ -5299,9 +5307,7 @@ def compute_code_changes(
             else:
                 brc_raw = (wt_snap or {}).get("branch_reflog_count", -1)
                 brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
-                wt_main_root = repo_root or _main_repo_from_common_dir(
-                    str((wt_snap or {}).get("common_dir") or ""), timeout=git_timeout
-                )
+                wt_main_root = _resolve_wt_main_root(wt_snap, repo_root, timeout=git_timeout)
                 changed_code.update(
                     _diff_branch_in_main_repo(
                         wt_main_root,
