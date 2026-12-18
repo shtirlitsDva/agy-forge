@@ -5141,11 +5141,32 @@ def compute_active_code_changes(
         cmp_k = abs_p.lower() if os.name == "nt" else abs_p
         post_edit_paths[cmp_k] = abs_p
 
+    known_wt_roots = sorted(
+        {
+            _resolve_abs(r)
+            for r in (
+                list(wt_root_by_cmp.values())
+                + [k for k in (state.get("tracked_worktrees") or {}).keys() if k]
+            )
+            if r
+        },
+        key=len,
+        reverse=True,
+    )
     repo_cache: dict[str, str] = {}
     for _cmp_k, abs_p in sorted(post_edit_paths.items()):
-        if is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd):
+        if _is_gate_state_path(abs_p, cwd) or (
+            bool(artifact_dir) and _path_is_inside_dir(abs_p, _resolve_abs(artifact_dir))
+        ):
             continue
-        file_repo = _git_root_for_file(abs_p, repo_cache, timeout=git_timeout)
+        matched_wt_root = ""
+        for wt_r in known_wt_roots:
+            if _path_is_inside_dir(abs_p, wt_r):
+                matched_wt_root = wt_r
+                break
+        file_repo = matched_wt_root or _git_root_for_file(abs_p, repo_cache, timeout=git_timeout)
+        if is_ignored_path(abs_p, settings, artifact_dir, base_dir=file_repo or cwd):
+            continue
         file_repo_cmp = _norm_compare(file_repo) if file_repo else ""
         if main_root_cmp and file_repo_cmp == main_root_cmp:
             key = _norm_posix(os.path.relpath(abs_p, _resolve_abs(main_root)))
@@ -5286,20 +5307,28 @@ def compute_code_changes(
 
     repo_cache: dict[str, str] = {}
     for _cmp_k, abs_p in sorted(all_direct_paths.items()):
-        if is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd):
+        if _is_gate_state_path(abs_p, cwd) or (
+            bool(artifact_dir) and _path_is_inside_dir(abs_p, _resolve_abs(artifact_dir))
+        ):
             continue
         # Check tracked worktrees BEFORE _git_root_for_file so a deleted nested worktree
         # (e.g. main_repo/.worktrees/pr99/...) never walks up into main_repo and gets dropped (HIGH-1).
+        matched_tracked_wt_root = ""
         matched_tracked_wt_cmp = ""
         for wt_root_abs, wt_cmp in tracked_wt_roots:
             if _path_is_inside_dir(abs_p, wt_root_abs):
+                matched_tracked_wt_root = wt_root_abs
                 matched_tracked_wt_cmp = wt_cmp
                 break
         if matched_tracked_wt_cmp:
             if matched_tracked_wt_cmp in checked_wt_cmps:
                 continue
+            if is_ignored_path(abs_p, settings, artifact_dir, base_dir=matched_tracked_wt_root):
+                continue
         else:
             file_repo = _git_root_for_file(abs_p, repo_cache, timeout=git_timeout)
+            if is_ignored_path(abs_p, settings, artifact_dir, base_dir=file_repo or cwd):
+                continue
             file_repo_cmp = _norm_compare(file_repo) if file_repo else ""
             if main_git_ok and repo_root_cmp and file_repo_cmp == repo_root_cmp:
                 continue
@@ -5726,6 +5755,9 @@ def scan_transcript_reviews(
     all_edit_paths: list[str] = []
     edit_events: list[tuple[int, str]] = []
     worktree_add_events: list[tuple[int, int, str, str, bool, bool]] = []
+    known_wt_dirs: list[str] = []
+    known_wt_cmps: set[str] = set()
+    scan_repo_cache: dict[str, str] = {}
     gh_events: list[dict[str, Any]] = []
     verified_commands: list[dict[str, Any]] = []
     verified_mcp_calls: list[dict[str, Any]] = []
@@ -5761,12 +5793,18 @@ def scan_transcript_reviews(
                                 or _is_gate_state_path(abs_p, cwd)
                                 or (bool(artifact_dir) and _path_is_inside_dir(abs_p, _resolve_abs(artifact_dir)))
                             )
-                            is_code = (
-                                bool(abs_p)
-                                and not is_ignored_path(abs_p, settings, artifact_dir, base_dir=cwd)
-                                and not is_doc_file(abs_p, settings)
-                            )
                             if abs_p and not is_internal:
+                                edit_base = ""
+                                for wt_d in known_wt_dirs:
+                                    if _path_is_inside_dir(abs_p, wt_d):
+                                        edit_base = wt_d
+                                        break
+                                if not edit_base:
+                                    edit_base = _git_root_for_file(abs_p, scan_repo_cache, timeout=2.0) or cwd
+                                is_code = (
+                                    not is_ignored_path(abs_p, settings, artifact_dir, base_dir=edit_base)
+                                    and not is_doc_file(abs_p, settings)
+                                )
                                 pending_tools.append((step_idx, name, (abs_p, is_code)))
                             else:
                                 pending_tools.append((step_idx, name, None))
@@ -5843,6 +5881,13 @@ def scan_transcript_reviews(
                                         bool(spec.get("is_dynamic")),
                                     )
                                 )
+                                if spec.get("path") and not spec.get("is_dynamic"):
+                                    wt_d_abs = _resolve_abs(str(spec["path"]), cwd)
+                                    wt_d_cmp = _norm_compare(wt_d_abs)
+                                    if wt_d_abs and wt_d_cmp not in known_wt_cmps:
+                                        known_wt_cmps.add(wt_d_cmp)
+                                        known_wt_dirs.append(wt_d_abs)
+                                        known_wt_dirs.sort(key=len, reverse=True)
                             gh_info = t_payload.get("gh_info")
                             cmd_str = str(t_payload.get("cmd") or "")
                             if status == "DONE":
@@ -6467,6 +6512,28 @@ def _evaluate_github_workflow_gate(
     )
 
 
+def _settings_for_repo_target(
+    target_path: str,
+    base_settings: dict[str, Any],
+    default_settings: dict[str, Any],
+    repo_hint: str,
+    cache: dict[str, dict[str, Any]],
+    *,
+    fallback_repo: str = "",
+    timeout: float = 2.0,
+) -> dict[str, Any]:
+    """Resolve per-repo effective settings for a worktree/repo target, cached by main repo root."""
+    main_root = _resolve_main_repo_root(target_path, timeout=timeout) if target_path else ""
+    if not main_root and fallback_repo:
+        main_root = _resolve_main_repo_root(fallback_repo, timeout=timeout)
+    if not main_root or _norm_compare(main_root) == _norm_compare(repo_hint):
+        return default_settings
+    key = _norm_compare(main_root)
+    if key not in cache:
+        cache[key] = load_effective_settings(base_settings, main_root, timeout=timeout)
+    return cache[key]
+
+
 def _scan_and_reload_repo_settings(
     transcript_path: str,
     turn_start: int,
@@ -6760,6 +6827,22 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 return {}
             is_ro, _ = _classify_run_command(cmd_line)
             registered_any = False
+            wt_settings_cache: dict[str, dict[str, Any]] = {}
+            cmd_repo = ""
+            if not _resolve_main_repo_root(repo_hint, timeout=2.0):
+                cmd_repo = _infer_repo_from_command(cmd_line, cwd, timeout=2.0)
+
+            def _wt_settings(target_path: str) -> dict[str, Any]:
+                return _settings_for_repo_target(
+                    target_path,
+                    base_settings,
+                    settings,
+                    repo_hint,
+                    wt_settings_cache,
+                    fallback_repo=cmd_repo,
+                    timeout=2.0,
+                )
+
             if has_wt_kw:
                 pre_existing_wt_cmps = {_norm_compare(k) for k in (state.get("tracked_worktrees") or {}).keys()}
                 pre_existing_wt_cmps |= {
@@ -6770,15 +6853,20 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                     str(p) for p in ((state.get("baseline") or {}).get("pre_existing_worktrees") or []) if p
                 }
                 registered_cmps: set[str] = set()
+                disabled_cmps: set[str] = set()
                 parsed_specs = _parse_worktree_add_specs(cmd_line, cwd)
                 static_specs = [s for s in parsed_specs if not s.get("is_dynamic")]
                 dynamic_specs = [s for s in parsed_specs if s.get("is_dynamic")]
                 all_static_registered = bool(static_specs) and not dynamic_specs
                 for spec in static_specs:
+                    spec_settings = _wt_settings(spec["path"])
+                    if not spec_settings.get("enabled", True):
+                        disabled_cmps.add(_norm_compare(_resolve_abs(spec["path"])))
+                        continue
                     reg_ok = _register_tracked_worktree(
                         state,
                         spec["path"],
-                        settings,
+                        spec_settings,
                         artifact_dir,
                         from_add=True,
                         branch_hint=spec.get("branch", ""),
@@ -6798,7 +6886,10 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 # unresolved/dynamic spec OR when `cmd_line` contains unparsed `worktree ... add`
                 # invocations (even alongside a decoy static `git worktree add`; R14 HIGH-1).
                 fallback_specs = dynamic_specs + [
-                    s for s in static_specs if _norm_compare(_resolve_abs(s["path"])) not in registered_cmps
+                    s
+                    for s in static_specs
+                    if _norm_compare(_resolve_abs(s["path"])) not in registered_cmps
+                    and _norm_compare(_resolve_abs(s["path"])) not in disabled_cmps
                 ]
                 has_removal_in_cmd = bool(_WORKTREE_REMOVAL_KW_RE.search(cmd_line))
                 raw_wt_add_count = len(
@@ -6807,7 +6898,7 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 unparsed_wt_add_count = max(0, raw_wt_add_count - len(parsed_specs))
                 matched_dynamic_count = 0
                 matched_dynamic_exact_branch_count = 0
-                main_root_fb = str((state.get("baseline") or {}).get("repo_root") or "")
+                main_root_fb = str((state.get("baseline") or {}).get("repo_root") or "") or cmd_repo
                 main_cmp_fb = _norm_compare(main_root_fb) if main_root_fb else ""
                 if fallback_specs and raw_wt_add_count > 0:
                     for wt_p, wt_br in _list_git_worktree_entries(main_root_fb, timeout=4.0):
@@ -6817,10 +6908,13 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                         if wt_cmp_fb in registered_cmps or wt_cmp_fb in pre_existing_wt_cmps:
                             continue
                         if _fallback_matches_worktree_spec(fallback_specs, wt_p, wt_br):
+                            fb_settings = _wt_settings(wt_p)
+                            if not fb_settings.get("enabled", True):
+                                continue
                             if _register_tracked_worktree(
                                 state,
                                 wt_p,
-                                settings,
+                                fb_settings,
                                 artifact_dir,
                                 from_add=True,
                                 branch_hint=wt_br,
@@ -6868,10 +6962,13 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                     entries_to_register = named_entries if has_removal_in_cmd else (named_entries or new_entries)
                     exotic_matched_count = 0
                     for wt_p, wt_br in entries_to_register:
+                        ex_settings = _wt_settings(wt_p)
+                        if not ex_settings.get("enabled", True):
+                            continue
                         if _register_tracked_worktree(
                             state,
                             wt_p,
-                            settings,
+                            ex_settings,
                             artifact_dir,
                             from_add=True,
                             branch_hint=wt_br,
@@ -6886,10 +6983,11 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                             registered_cmps.add(_norm_compare(wt_p))
                     if has_removal_in_cmd and exotic_matched_count < unparsed_wt_add_count and main_root_fb:
                         unparsed_path = os.path.join(main_root_fb, "__unparsed_worktree_add__")
-                        if _register_tracked_worktree(
+                        unp_settings = _wt_settings(main_root_fb)
+                        if unp_settings.get("enabled", True) and _register_tracked_worktree(
                             state,
                             unparsed_path,
-                            settings,
+                            unp_settings,
                             artifact_dir,
                             from_add=True,
                             branch_hint="",
@@ -6917,10 +7015,13 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                             dyn_steps.append(step_idx)
                     else:
                         for spec in dynamic_specs:
+                            dyn_settings = _wt_settings(spec["path"])
+                            if not dyn_settings.get("enabled", True):
+                                continue
                             if _register_tracked_worktree(
                                 state,
                                 spec["path"],
-                                settings,
+                                dyn_settings,
                                 artifact_dir,
                                 from_add=True,
                                 branch_hint=spec.get("branch", ""),
@@ -6932,16 +7033,19 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                             ):
                                 registered_any = True
             dirty_state = registered_any
-            if state.get("tracked_worktrees") and (not is_ro or registered_any):
-                _refresh_pending_worktree_code(
-                    state, settings, artifact_dir, active_seal=active_seal, cmd_line=cmd_line, step_idx=step_idx, timeout=4.0
-                )
-                dirty_state = True
-            if has_sealed_wt and (not is_ro or has_wt_kw):
-                _refresh_pending_sealed_worktree_code(
-                    state, active_seal, settings, artifact_dir, cmd_line=cmd_line, step_idx=step_idx, timeout=4.0
-                )
-                dirty_state = True
+            refresh_repo = _infer_active_repo_root(state, None, cwd, timeout=2.0) or cmd_repo
+            refresh_settings = _wt_settings(refresh_repo)
+            if refresh_settings.get("enabled", True):
+                if state.get("tracked_worktrees") and (not is_ro or registered_any):
+                    _refresh_pending_worktree_code(
+                        state, refresh_settings, artifact_dir, active_seal=active_seal, cmd_line=cmd_line, step_idx=step_idx, timeout=4.0
+                    )
+                    dirty_state = True
+                if has_sealed_wt and (not is_ro or has_wt_kw):
+                    _refresh_pending_sealed_worktree_code(
+                        state, active_seal, refresh_settings, artifact_dir, cmd_line=cmd_line, step_idx=step_idx, timeout=4.0
+                    )
+                    dirty_state = True
             if dirty_state:
                 save_state(st_path, state)
         elif tool_name == "invoke_subagent":

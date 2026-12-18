@@ -8034,6 +8034,229 @@ class ReviewGateTests(unittest.TestCase):
         self.assertEqual(st3.get("last_code_edit_step"), -1)
         self.assertEqual(st3.get("tool_edits"), {})
 
+    def test_v22_issue11_sibling_worktree_ignored_paths_in_scan_and_code_changes(self) -> None:
+        """Issue #11: scan_transcript_reviews, compute_code_changes, and compute_active_code_changes pass file_repo to is_ignored_path."""
+        main_repo = self.repo
+        (main_repo / ".agy-forge.json").write_text(
+            json.dumps(
+                {
+                    "ignore_path_prefixes": [".git/", "node_modules/", "generated/"],
+                    "workflow": {
+                        "require_worktree": False,
+                        "require_github_issue": False,
+                        "require_github_pr": False,
+                        "file_unrelated_issues": False,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        eff_cfg = review_gate.load_effective_settings(self.settings, str(main_repo))
+
+        # Create a sibling worktree outside main_repo (cwd = main_repo).
+        sib_wt = self.root / "repo_issue11_wt"
+        _git(main_repo, "worktree", "add", "-b", "feat/issue11-wt", str(sib_wt), "HEAD")
+        nm_dir = sib_wt / "node_modules"
+        nm_dir.mkdir()
+        nm_js = nm_dir / "pkg.js"
+        nm_js.write_text("module.exports = 1;\n", encoding="utf-8")
+        gen_dir = sib_wt / "generated"
+        gen_dir.mkdir()
+        gen_py = gen_dir / "out.py"
+        gen_py.write_text("X = 1\n", encoding="utf-8")
+
+        # (1) `scan_transcript_reviews`: ignored files in sibling worktree MUST NOT advance `last_code_edit_step` or enter `edit_paths`.
+        steps_ign = [
+            _main_user_step(0, "Edit ignored files in sibling worktree"),
+            _planner_edit_step(1, str(nm_js), "write_file"),
+            _generic_step(2, "ok"),
+            _planner_edit_step(3, str(gen_py), "write_file"),
+            _generic_step(4, "ok"),
+        ]
+        _write_jsonl(self.transcript, steps_ign)
+        scan_ign = review_gate.scan_transcript_reviews(
+            str(self.transcript), 0, eff_cfg, str(self.artifact), cwd=str(main_repo)
+        )
+        self.assertEqual(scan_ign["last_code_edit_step"], -1)
+        self.assertEqual(scan_ign["edit_paths"], [])
+
+        # (2) `compute_code_changes`: direct edits to ignored files in sibling worktree (untracked/deleted wt) are ignored.
+        st_pre = review_gate._init_turn_state("conv-i11-pre", str(main_repo), 0, eff_cfg, str(self.artifact))
+        st_pre["tool_edits"] = {str(nm_js): "h1", str(gen_py): "h2"}
+        ch_pre = review_gate.compute_code_changes(
+            str(main_repo), st_pre, eff_cfg, str(self.artifact), extra_edit_paths=[str(nm_js), str(gen_py)]
+        )
+        self.assertEqual(ch_pre["code_files"], [])
+
+        # (3) `compute_active_code_changes` (post-PASS seal): post-PASS edits to ignored files in sibling worktree MUST NOT re-arm seal!
+        self.cid = "conv-issue11-postpass"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Edit real code then ignored file in sibling worktree")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(main_repo), invocationNum=0, lastUserInput="Edit sibling worktree"),
+            eff_cfg,
+        )
+        real_py = sib_wt / "app.py"
+        real_py.write_text("def add(a, b): return a + b + 1\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(main_repo),
+                stepIdx=2,
+                toolCall={"name": "write_file", "args": {"Path": json.dumps(str(real_py))}},
+            ),
+            eff_cfg,
+        )
+        steps_pass = [
+            _main_user_step(0, "Edit sibling worktree"),
+            _planner_edit_step(1, str(real_py), "write_file"),
+            _generic_step(2, "ok"),
+            _planner_invoke_step(
+                3,
+                "adversarial-reviewer",
+                "Hostile Adversarial Reviewer (Round 1)",
+                f"{review_gate.REVIEWER_SENTINEL}\nReview app.py",
+                model="inherit",
+            ),
+            _subagent_created_step(4, "rev-i11-1"),
+            _subagent_reply_step(
+                5,
+                "rev-i11-1",
+                {"verdict": "PASS", "round": 1, "plan_gaps": 0, "counts": {"high": 0, "medium": 0, "low": 0}},
+            ),
+        ]
+        _write_jsonl(self.transcript, steps_pass)
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(main_repo), invocationNum=0, lastUserInput="Edit sibling worktree"),
+            eff_cfg,
+        )
+        # Now edit ignored `generated/out.py` and `node_modules/pkg.js` AFTER PASS!
+        gen_py.write_text("X = 2\n", encoding="utf-8")
+        nm_js.write_text("module.exports = 2;\n", encoding="utf-8")
+        steps_post_ign = steps_pass + [
+            _planner_edit_step(6, str(gen_py), "write_file"),
+            _generic_step(7, "ok"),
+            _planner_edit_step(8, str(nm_js), "write_file"),
+            _generic_step(9, "ok"),
+        ]
+        _write_jsonl(self.transcript, steps_post_ign)
+        out_stop = review_gate.handle_event(
+            self._ev(
+                "Stop",
+                cwd=str(main_repo),
+                lastUserInput="Edit sibling worktree",
+                terminationReason="NO_TOOL_CALL",
+                fullyIdle=True,
+            ),
+            eff_cfg,
+        )
+        self.assertEqual(out_stop, {})
+
+    def test_v22_issue12_posttool_run_command_uses_per_repo_settings_for_nongit_cwd(self) -> None:
+        """Issue #12: PostToolUse(run_command) loads per-repo settings for worktree registration & refresh under non-git cwd."""
+        nongit_parent = self.root / "nongit_p12"
+        nongit_parent.mkdir()
+        child_repo = nongit_parent / "child_repo"
+        child_repo.mkdir()
+        _git(child_repo, "init")
+        _git(child_repo, "config", "user.email", "t@t.com")
+        _git(child_repo, "config", "user.name", "t")
+        (child_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git(child_repo, "add", ".")
+        _git(child_repo, "commit", "-m", "init")
+
+        # Per-repo config defines custom doc extension `.customdoc` and custom ignored prefix `generated/`.
+        (child_repo / ".agy-forge.json").write_text(
+            json.dumps(
+                {
+                    "doc_extensions": [".md", ".customdoc"],
+                    "ignore_path_prefixes": [".git/", "generated/"],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # (1) Creating a worktree via `run_command` from non-git parent and writing only a `.customdoc` & `generated/`
+        #     file inside it via shell commands MUST NOT latch them into `pending_worktree_code`.
+        self.cid = "conv-issue12-run-cmd-per-repo"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Create worktree and edit customdoc")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Create worktree"),
+            self.settings,
+        )
+        wt_dir = nongit_parent / "child_repo_wt12"
+        _git(child_repo, "worktree", "add", "-b", "feat/i12", str(wt_dir), "HEAD")
+        add_cmd = f'git -C "{child_repo}" worktree add -b feat/i12 "{wt_dir}" HEAD'
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(nongit_parent),
+                stepIdx=2,
+                toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(add_cmd)}},
+            ),
+            self.settings,
+        )
+        (wt_dir / "notes.customdoc").write_text("notes\n", encoding="utf-8")
+        (wt_dir / "generated").mkdir()
+        (wt_dir / "generated" / "auto.py").write_text("A = 1\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(nongit_parent),
+                stepIdx=4,
+                toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(f'echo hi > "{wt_dir / "notes.customdoc"}"')}},
+            ),
+            self.settings,
+        )
+        st1 = review_gate.load_state(review_gate.state_file_path(self.cid))
+        self.assertIn(review_gate._resolve_abs(str(wt_dir)), st1.get("tracked_worktrees") or {})
+        wt_pending = review_gate._get_pending_wt(st1.get("pending_worktree_code") or {}, str(wt_dir))
+        self.assertEqual(wt_pending, {}, "Per-repo customdoc and generated/ files should not latch into pending_worktree_code")
+
+        # (2) Narrowed `doc_extensions: [".md"]` makes `.txt` gated code -> shell edit to `.txt` MUST latch!
+        (child_repo / ".agy-forge.json").write_text(
+            json.dumps({"doc_extensions": [".md"]}),
+            encoding="utf-8",
+        )
+        (wt_dir / "spec.txt").write_text("requirement\n", encoding="utf-8")
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(nongit_parent),
+                stepIdx=6,
+                toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(f'echo req > "{wt_dir / "spec.txt"}"')}},
+            ),
+            self.settings,
+        )
+        st2 = review_gate.load_state(review_gate.state_file_path(self.cid))
+        wt_pending2 = review_gate._get_pending_wt(st2.get("pending_worktree_code") or {}, str(wt_dir))
+        self.assertTrue(
+            any(k.endswith("/spec.txt") for k in wt_pending2.keys()),
+            f"Expected spec.txt latched under narrowed doc_extensions, got {wt_pending2}",
+        )
+
+        # (3) Per-repo `enabled: false` skips registering the worktree cleanly.
+        (child_repo / ".agy-forge.json").write_text(json.dumps({"enabled": False}), encoding="utf-8")
+        self.cid = "conv-issue12-disabled"
+        _write_jsonl(self.transcript, [_main_user_step(0, "Create worktree in disabled repo")])
+        review_gate.handle_event(
+            self._ev("PreInvocation", cwd=str(nongit_parent), invocationNum=0, lastUserInput="Create worktree"),
+            self.settings,
+        )
+        wt_dir2 = nongit_parent / "child_repo_wt12_dis"
+        _git(child_repo, "worktree", "add", "-b", "feat/i12-dis", str(wt_dir2), "HEAD")
+        add_cmd2 = f'git -C "{child_repo}" worktree add -b feat/i12-dis "{wt_dir2}" HEAD'
+        review_gate.handle_event(
+            self._ev(
+                "PostToolUse",
+                cwd=str(nongit_parent),
+                stepIdx=2,
+                toolCall={"name": "run_command", "args": {"CommandLine": json.dumps(add_cmd2)}},
+            ),
+            self.settings,
+        )
+        st3 = review_gate.load_state(review_gate.state_file_path(self.cid))
+        self.assertEqual(st3.get("tracked_worktrees") or {}, {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
