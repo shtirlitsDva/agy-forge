@@ -5305,6 +5305,7 @@ def compute_code_changes(
         cmp_k = abs_p.lower() if os.name == "nt" else abs_p
         all_direct_paths[cmp_k] = abs_p
 
+    tracked_wt_roots.sort(key=lambda item: len(item[0]), reverse=True)
     repo_cache: dict[str, str] = {}
     for _cmp_k, abs_p in sorted(all_direct_paths.items()):
         if _is_gate_state_path(abs_p, cwd) or (
