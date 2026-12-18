@@ -8338,6 +8338,188 @@ class ReviewGateTests(unittest.TestCase):
         st3 = review_gate.load_state(review_gate.state_file_path(self.cid))
         self.assertEqual(st3.get("tracked_worktrees") or {}, {})
 
+    def test_v22_issues14_15_16_17_posix_ignore_nongit_deleted_wt_and_infer_cmd(self) -> None:
+        """Issues #14, #15, #16, #17: POSIX mixed-case ignore prefixes, non-git deleted worktree branch diff, and single-segment command repo inference."""
+        # (#14) POSIX case-sensitivity: mixed-case `ignore_path_prefixes` matches mixed-case absolute paths
+        # when `_norm_compare` preserves case (POSIX behavior).
+        cfg_14 = review_gate._merge_typed_settings(
+            review_gate.DEFAULT_SETTINGS,
+            {"ignore_path_prefixes": ["Generated/", "Build/Output/"]},
+        )
+
+        def _posix_norm_compare(path_str: str, cwd: str = "") -> str:
+            resolved = review_gate._resolve_abs(path_str, cwd) if path_str else ""
+            return review_gate._norm_posix(resolved)
+
+        repo_14 = self.root / "MyRepo"
+        anc_repo_14 = self.root / "Generated" / "MyRepo"
+        with mock.patch.object(review_gate, "_norm_compare", side_effect=_posix_norm_compare):
+            self.assertTrue(
+                review_gate.is_ignored_path(
+                    str(repo_14 / "Generated" / "out.py"),
+                    cfg_14,
+                    "",
+                    base_dir=str(repo_14),
+                )
+            )
+            self.assertTrue(
+                review_gate.is_ignored_path(
+                    str(repo_14 / "Build" / "Output" / "app.cs"),
+                    cfg_14,
+                    "",
+                    base_dir=str(repo_14),
+                )
+            )
+            self.assertFalse(
+                review_gate.is_ignored_path(
+                    str(repo_14 / "src" / "App.cs"),
+                    cfg_14,
+                    "",
+                    base_dir=str(repo_14),
+                )
+            )
+            # Ancestor folder outside base_dir still must not cause false positive on POSIX.
+            self.assertFalse(
+                review_gate.is_ignored_path(
+                    str(anc_repo_14 / "src" / "App.cs"),
+                    cfg_14,
+                    "",
+                    base_dir=str(anc_repo_14),
+                )
+            )
+
+        # (#16) `_infer_repo_from_command` recognizes single-segment relative directory tokens (`git -C child_repo ...`, `cd child_repo && ...`).
+        nongit_parent = self.root / "nongit_p14_16"
+        nongit_parent.mkdir()
+        child_repo = nongit_parent / "child_repo"
+        child_repo.mkdir()
+        _git(child_repo, "init")
+        _git(child_repo, "config", "user.email", "t@t.com")
+        _git(child_repo, "config", "user.name", "t")
+        (child_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git(child_repo, "add", ".")
+        _git(child_repo, "commit", "-m", "init")
+
+        self.assertEqual(
+            review_gate._norm_compare(
+                review_gate._infer_repo_from_command("git -C child_repo status", str(nongit_parent))
+            ),
+            review_gate._norm_compare(str(child_repo)),
+        )
+        self.assertEqual(
+            review_gate._norm_compare(
+                review_gate._infer_repo_from_command("cd child_repo && msbuild", str(nongit_parent))
+            ),
+            review_gate._norm_compare(str(child_repo)),
+        )
+        self.assertEqual(
+            review_gate._infer_repo_from_command("echo hello world", str(nongit_parent)),
+            "",
+        )
+
+        # (#15) Under non-git `cwd` (`baseline.repo_root == ""`), deleting a tracked or sealed worktree after
+        #       committing on its branch still detects the unreviewed branch diff via `_main_repo_from_common_dir`!
+        wt_pre = nongit_parent / "child_wt_pre15"
+        _git(child_repo, "worktree", "add", "-b", "feat/i15-pre", str(wt_pre), "HEAD")
+        wt_pre_snap = review_gate._snapshot_new_worktree_baseline(str(wt_pre), self.settings, str(self.artifact))
+        self.assertTrue(wt_pre_snap.get("common_dir"))
+        (wt_pre / "unreviewed.py").write_text("U = 1\n", encoding="utf-8")
+        _git(wt_pre, "add", "unreviewed.py")
+        _git(wt_pre, "commit", "-m", "unreviewed pre-pass commit")
+        _git(child_repo, "worktree", "remove", "--force", str(wt_pre))
+        self.assertFalse(wt_pre.exists())
+
+        wt_pre_abs = review_gate._resolve_abs(str(wt_pre))
+        st_pre15 = review_gate._init_turn_state("conv-i15-pre", str(nongit_parent), 0, self.settings, str(self.artifact))
+        self.assertEqual(st_pre15["baseline"]["repo_root"], "")
+        st_pre15["tracked_worktrees"] = {wt_pre_abs: wt_pre_snap}
+
+        # (15a) `_refresh_pending_worktree_code` latches `unreviewed.py` via branch diff (even on a pure cleanup command)!
+        review_gate._refresh_pending_worktree_code(
+            st_pre15,
+            self.settings,
+            str(self.artifact),
+            cmd_line=f'git -C "{child_repo}" worktree remove --force "{wt_pre}"',
+            step_idx=5,
+        )
+        latched_pre15 = review_gate._get_pending_wt(st_pre15.get("pending_worktree_code") or {}, wt_pre_abs)
+        self.assertTrue(
+            any(k.endswith("/unreviewed.py") for k in latched_pre15.keys()),
+            f"Expected unreviewed.py from branch diff under non-git cwd, got {latched_pre15}",
+        )
+
+        # (15b) `compute_code_changes` without prior pending latch also detects `unreviewed.py` via `common_dir` fallback!
+        st_pre15_clean = json.loads(json.dumps(st_pre15))
+        st_pre15_clean["pending_worktree_code"] = {}
+        ch_pre15 = review_gate.compute_code_changes(str(nongit_parent), st_pre15_clean, self.settings, str(self.artifact))
+        self.assertTrue(
+            any(k.endswith("/unreviewed.py") for k in ch_pre15["code_files"]),
+            f"Expected compute_code_changes to catch unreviewed.py via common_dir fallback, got {ch_pre15['code_files']}",
+        )
+
+        # (15c) Sealed worktree deleted after a post-PASS commit under non-git `cwd`:
+        #       BOTH `_refresh_pending_sealed_worktree_code` AND `compute_active_code_changes` detect `postpass.py`!
+        wt_sealed = nongit_parent / "child_wt_sealed15"
+        _git(child_repo, "worktree", "add", "-b", "feat/i15-sealed", str(wt_sealed), "HEAD")
+        wt_sealed_snap = review_gate._snapshot_new_worktree_baseline(str(wt_sealed), self.settings, str(self.artifact))
+        (wt_sealed / "postpass.py").write_text("P = 1\n", encoding="utf-8")
+        _git(wt_sealed, "add", "postpass.py")
+        _git(wt_sealed, "commit", "-m", "sneaky post-pass commit")
+        _git(child_repo, "worktree", "remove", "--force", str(wt_sealed))
+        self.assertFalse(wt_sealed.exists())
+
+        wt_sealed_abs = review_gate._resolve_abs(str(wt_sealed))
+        active_seal_15 = {
+            "reply_step": 3,
+            "spawn_step": 1,
+            "sender": "rev-15",
+            "main_repo": {"repo_root": ""},
+            "worktree_seals": {wt_sealed_abs: wt_sealed_snap},
+            "reviewed_rel_hashes_by_repo": {},
+            "non_git_hashes": {},
+        }
+        st_sealed15 = review_gate._init_turn_state("conv-i15-sealed", str(nongit_parent), 0, self.settings, str(self.artifact))
+        st_sealed15["pass_seal"] = active_seal_15
+
+        review_gate._refresh_pending_sealed_worktree_code(
+            st_sealed15,
+            active_seal_15,
+            self.settings,
+            str(self.artifact),
+            cmd_line=f'git -C "{child_repo}" worktree remove --force "{wt_sealed}"',
+            step_idx=7,
+        )
+        latched_sealed15 = review_gate._get_pending_wt(
+            st_sealed15.get("pending_sealed_worktree_code") or {}, wt_sealed_abs
+        )
+        self.assertTrue(
+            any(k.endswith("/postpass.py") for k in latched_sealed15.keys()),
+            f"Expected postpass.py latched by _refresh_pending_sealed_worktree_code, got {latched_sealed15}",
+        )
+
+        # Direct `compute_active_code_changes` without prior pending latch also catches `postpass.py`!
+        st_sealed15_direct = json.loads(json.dumps(st_sealed15))
+        st_sealed15_direct["pending_sealed_worktree_code"] = {}
+        scan_empty15 = {
+            "last_code_edit_step": -1,
+            "edit_paths": [],
+            "all_edit_paths": [],
+            "edit_events": [],
+            "worktree_add_events": [],
+            "verdicts": [{"reply_step": 3, "spawn_step": 1, "sender": "rev-15", "passed": True}],
+        }
+        ch_sealed15 = review_gate.compute_active_code_changes(
+            str(nongit_parent), st_sealed15_direct, scan_empty15, self.settings, str(self.artifact)
+        )
+        self.assertTrue(
+            any(k.endswith("/postpass.py") for k in ch_sealed15["code_files"]),
+            f"Expected compute_active_code_changes to catch postpass.py via common_dir fallback, got {ch_sealed15['code_files']}",
+        )
+
+        # (#17) Dead variable `all_static_registered` removed from review_gate.py.
+        src_text = (review_gate.PLUGIN_ROOT / "hooks" / "review_gate.py").read_text(encoding="utf-8")
+        self.assertNotIn("all_static_registered", src_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

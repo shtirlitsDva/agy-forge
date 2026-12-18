@@ -1045,11 +1045,22 @@ def _infer_repo_from_command(cmd_line: str, cwd: str, timeout: float = 2.0) -> s
     """Best-effort repo root inference from directory/file arguments inside a shell command."""
     repo_cache: dict[str, str] = {}
     for _seg_text, tokens in _extract_executable_segments(cmd_line):
-        for tok in tokens:
+        for idx, tok in enumerate(tokens):
             if not tok or tok.startswith("-"):
                 continue
             cand = tok.split("=", 1)[1] if ("=" in tok and (":" in tok or "/" in tok or "\\" in tok)) else tok
-            if not any(ch in cand for ch in ("/", "\\", ":")):
+            has_sep = any(ch in cand for ch in ("/", "\\", ":"))
+            if not has_sep:
+                # Allow single-segment relative directory tokens (e.g. `git -C child_repo ...`, `cd child_repo`)
+                # as long as it's an argument (not the command head) and resolves to an existing directory.
+                if idx == 0 or not cwd:
+                    continue
+                abs_p = _resolve_abs(cand, cwd)
+                if not abs_p or not os.path.isdir(abs_p):
+                    continue
+                res = _resolve_main_repo_root(abs_p, timeout=timeout)
+                if res:
+                    return res
                 continue
             abs_p = _resolve_abs(cand, cwd)
             if not abs_p:
@@ -1677,9 +1688,9 @@ def is_ignored_path(
             base_cmp = _norm_compare(base_dir).rstrip("/") + "/"
             p_cmp = _norm_compare(path_str)
             if p_cmp.startswith(base_cmp):
-                rel_check = p_cmp[len(base_cmp):]
+                rel_check = p_cmp[len(base_cmp):].lower()
             else:
-                rel_check = os.path.basename(p_cmp)
+                rel_check = os.path.basename(p_cmp).lower()
         else:
             rel_check = os.path.basename(low)
 
@@ -4707,8 +4718,11 @@ def _refresh_pending_worktree_code(
             # 2. Check if its branch still exists in main_repo with new commits.
             brc_raw = (wt_snap or {}).get("branch_reflog_count", -1)
             brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+            wt_main_root = main_root or _main_repo_from_common_dir(
+                str((wt_snap or {}).get("common_dir") or ""), timeout=timeout
+            )
             branch_changes = _diff_branch_in_main_repo(
-                main_root,
+                wt_main_root,
                 str((wt_snap or {}).get("head") or ""),
                 str((wt_snap or {}).get("branch") or ""),
                 settings,
@@ -4936,8 +4950,11 @@ def _refresh_pending_sealed_worktree_code(
             # 2. Check if its branch still exists in main_repo with unreviewed post-PASS commits.
             brc_raw = (wt_seal or {}).get("branch_reflog_count", -1)
             brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+            wt_main_root = main_root or _main_repo_from_common_dir(
+                str((wt_seal or {}).get("common_dir") or ""), timeout=timeout
+            )
             branch_changes = _diff_sealed_branch_in_main_repo(
-                main_root,
+                wt_main_root,
                 str((wt_seal or {}).get("head") or ""),
                 str((wt_seal or {}).get("branch") or ""),
                 wt_reviewed,
@@ -5056,9 +5073,12 @@ def compute_active_code_changes(
             else:
                 brc_raw = (wt_seal or {}).get("branch_reflog_count", -1)
                 brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+                wt_main_root = main_root or _main_repo_from_common_dir(
+                    str((wt_seal or {}).get("common_dir") or ""), timeout=git_timeout
+                )
                 post_code.update(
                     _diff_sealed_branch_in_main_repo(
-                        main_root,
+                        wt_main_root,
                         str((wt_seal or {}).get("head") or ""),
                         str((wt_seal or {}).get("branch") or ""),
                         wt_reviewed,
@@ -5100,9 +5120,12 @@ def compute_active_code_changes(
             else:
                 brc_raw = (wt_snap or {}).get("branch_reflog_count", -1)
                 brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+                wt_main_root = main_root or _main_repo_from_common_dir(
+                    str((wt_snap or {}).get("common_dir") or ""), timeout=git_timeout
+                )
                 post_code.update(
                     _diff_branch_in_main_repo(
-                        main_root,
+                        wt_main_root,
                         str((wt_snap or {}).get("head") or ""),
                         str((wt_snap or {}).get("branch") or ""),
                         settings,
@@ -5276,9 +5299,12 @@ def compute_code_changes(
             else:
                 brc_raw = (wt_snap or {}).get("branch_reflog_count", -1)
                 brc = brc_raw if isinstance(brc_raw, int) and not isinstance(brc_raw, bool) else -1
+                wt_main_root = repo_root or _main_repo_from_common_dir(
+                    str((wt_snap or {}).get("common_dir") or ""), timeout=git_timeout
+                )
                 changed_code.update(
                     _diff_branch_in_main_repo(
-                        repo_root,
+                        wt_main_root,
                         str((wt_snap or {}).get("head") or ""),
                         str((wt_snap or {}).get("branch") or ""),
                         settings,
@@ -6858,7 +6884,6 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                 parsed_specs = _parse_worktree_add_specs(cmd_line, cwd)
                 static_specs = [s for s in parsed_specs if not s.get("is_dynamic")]
                 dynamic_specs = [s for s in parsed_specs if s.get("is_dynamic")]
-                all_static_registered = bool(static_specs) and not dynamic_specs
                 for spec in static_specs:
                     spec_settings = _wt_settings(spec["path"])
                     if not spec_settings.get("enabled", True):
@@ -6880,8 +6905,6 @@ def handle_event(ev: dict[str, Any], settings: dict[str, Any] | None = None) -> 
                     if reg_ok:
                         registered_any = True
                         registered_cmps.add(_norm_compare(_resolve_abs(spec["path"])))
-                    else:
-                        all_static_registered = False
 
                 # Defense-in-depth fallback (R12/R13/R14): run whenever `worktree ... add` has any
                 # unresolved/dynamic spec OR when `cmd_line` contains unparsed `worktree ... add`
